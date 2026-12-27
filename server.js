@@ -1,428 +1,460 @@
-const express = require('express'), { Pool } = require('pg'), bcrypt = require('bcryptjs'), jwt = require('jsonwebtoken'),
-  multer = require('multer'), nodemailer = require('nodemailer'), crypto = require('crypto'), path = require('path');
-const DB = process.env.DATABASE_URL || '';
-const pool = new Pool({ connectionString: DB, ssl: /localhost|127\.0\.0\.1/.test(DB) ? false : { rejectUnauthorized: false } });
-const SECRET = process.env.JWT_SECRET || 'change-me-in-render';
-const BASE = process.env.BASE_URL || '';
-const q = (s, p) => pool.query(s, p).then(r => r.rows);
-const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 100 * 1024 * 1024 } });
-const h = fn => (req, res) => fn(req, res).catch(e => { console.error(e); res.status(500).json({ error: 'Server error' }); });
-const fail = (res, m, c = 400) => res.status(c).json({ error: m });
+// Endriome server
+const express = require('express'), crypto = require('crypto'), path = require('path');
+const { q, one, init } = require('./lib/db'), mail = require('./lib/mail'), media = require('./lib/media');
+const { SUBJ, DEFAULTS, flag, tagsOf } = require('./lib/rules');
+const E = process.env, DAY = 864e5, TWO_WEEKS = 14 * DAY;
+const ADMIN = 'endriome', RESERVED = ['endriome', 'wyre'], ADMIN_PASSWORD = E.ADMIN_PASSWORD || E.WYRE_ADMIN_PASSWORD;
 
-// ---------- schema ----------
-const SCHEMA = `
-CREATE TABLE IF NOT EXISTS users(id serial PRIMARY KEY,username text NOT NULL,uname_lc text UNIQUE NOT NULL,display text NOT NULL,pass text NOT NULL,email text,pending_email text,verify_token text,verified boolean DEFAULT false,bio text DEFAULT '',pfp int,theme text DEFAULT 'dark',subjects text[] DEFAULT '{}',settings jsonb DEFAULT '{}',is_staff boolean DEFAULT false,is_admin boolean DEFAULT false,badge int,uname_at timestamptz,bio_at timestamptz,tfa_code text,tfa_exp timestamptz,created timestamptz DEFAULT now());
-CREATE TABLE IF NOT EXISTS media(id serial PRIMARY KEY,mime text,data bytea,created timestamptz DEFAULT now());
-CREATE TABLE IF NOT EXISTS badges(id serial PRIMARY KEY,usr int REFERENCES users ON DELETE CASCADE,label text,color text);
-CREATE TABLE IF NOT EXISTS follows(follower int REFERENCES users ON DELETE CASCADE,followee int REFERENCES users ON DELETE CASCADE,PRIMARY KEY(follower,followee));
-CREATE TABLE IF NOT EXISTS videos(id serial PRIMARY KEY,owner int REFERENCES users ON DELETE CASCADE,media int,title text,descr text DEFAULT '',tags text[] DEFAULT '{}',comments_on boolean DEFAULT true,followers_only boolean DEFAULT false,duration real,created timestamptz DEFAULT now());
-CREATE INDEX IF NOT EXISTS vtags ON videos USING gin(tags);
-CREATE TABLE IF NOT EXISTS reactions(usr int REFERENCES users ON DELETE CASCADE,video int REFERENCES videos ON DELETE CASCADE,val int,PRIMARY KEY(usr,video));
-CREATE TABLE IF NOT EXISTS views(usr int REFERENCES users ON DELETE CASCADE,video int REFERENCES videos ON DELETE CASCADE,pct real,counted boolean DEFAULT false,PRIMARY KEY(usr,video));
-CREATE TABLE IF NOT EXISTS tag_scores(usr int REFERENCES users ON DELETE CASCADE,tag text,score real,PRIMARY KEY(usr,tag));
-CREATE TABLE IF NOT EXISTS creator_scores(usr int REFERENCES users ON DELETE CASCADE,creator int REFERENCES users ON DELETE CASCADE,score real,PRIMARY KEY(usr,creator));
-ALTER TABLE media ADD COLUMN IF NOT EXISTS key text;
-CREATE TABLE IF NOT EXISTS comments(id serial PRIMARY KEY,video int REFERENCES videos ON DELETE CASCADE,usr int REFERENCES users ON DELETE CASCADE,body text,pinned boolean DEFAULT false,created timestamptz DEFAULT now());
-CREATE TABLE IF NOT EXISTS comment_likes(usr int REFERENCES users ON DELETE CASCADE,comment int REFERENCES comments ON DELETE CASCADE,PRIMARY KEY(usr,comment));
-CREATE TABLE IF NOT EXISTS stories(id serial PRIMARY KEY,usr int REFERENCES users ON DELETE CASCADE,media int,kind text,duration real,created timestamptz DEFAULT now());
-CREATE TABLE IF NOT EXISTS notifs(id serial PRIMARY KEY,usr int REFERENCES users ON DELETE CASCADE,type text,body text,ref int,seen boolean DEFAULT false,created timestamptz DEFAULT now());
-CREATE TABLE IF NOT EXISTS threads(id serial PRIMARY KEY,kind text,name text,owner int,dmkey text UNIQUE,last_at timestamptz DEFAULT now());
-CREATE TABLE IF NOT EXISTS members(thread int REFERENCES threads ON DELETE CASCADE,usr int REFERENCES users ON DELETE CASCADE,status text DEFAULT 'active',PRIMARY KEY(thread,usr));
-CREATE TABLE IF NOT EXISTS messages(id serial PRIMARY KEY,thread int REFERENCES threads ON DELETE CASCADE,sender int REFERENCES users ON DELETE CASCADE,body text DEFAULT '',media int,video int,created timestamptz DEFAULT now());
-CREATE TABLE IF NOT EXISTS restr(id serial PRIMARY KEY,usr int REFERENCES users ON DELETE CASCADE,kind text,until timestamptz,reason text,created timestamptz DEFAULT now());`;
+class Oops extends Error { constructor(m, status = 400) { super(m); this.status = status; } }
+const no = (m, s) => { throw new Oops(m, s); };
+const h = fn => (req, res, next) => Promise.resolve().then(() => fn(req, res)).then(v => { if (v !== undefined && !res.headersSent) res.json(v); }).catch(next);
+const OK = { ok: true };
+const sha = s => crypto.createHash('sha256').update(s).digest('hex');
+const len = s => [...String(s)].length;
+const str = (v, max) => String(v ?? '').trim().slice(0, max);
+const nameOk = u => /^[A-Za-z0-9\-_.()]{3,21}$/.test(u || '');
 
-// ---------- constants ----------
-const SUBJ = {}; 
-`Gaming:gaming,games,gamer,minecraft,roblox|Music:music,song,singing,guitar,piano|Dance:dance,dancing,choreo|Comedy:comedy,funny,meme,skit,humor|Sports:sports,football,soccer,basketball|Fitness:fitness,gym,workout,running|Cooking:cooking,recipe,baking|Food:food,foodie,mukbang|Travel:travel,vacation,adventure|Fashion:fashion,style,outfit|Beauty:beauty,makeup,skincare|Art:art,painting,artist|Drawing:drawing,sketch,digitalart|Animation:animation,3d,cartoon|Technology:tech,technology,gadgets|Coding:coding,programming,developer|Science:science,space,physics,experiment|Education:education,learn,study,howto|Nature:nature,outdoors,hiking|Animals:animals,wildlife|Pets:pets,dog,cat,puppy|Cars:cars,racing,automotive|DIY:diy,crafts,build|Photography:photography,photo,camera|Film:film,movies,cinema|Anime:anime,manga|Books:books,reading,booktok|Business:business,money,entrepreneur|Health:health,wellness,mindfulness|News:news,politics,current`
-  .split('|').forEach(s => { const [n, t] = s.split(':'); SUBJ[n] = t.split(','); });
-const DEFAULTS = { videos_vis: 'everyone', story_vis: 'everyone', notif_follow: true, notif_milestone: true, group_req: true, twostep: false, safety: 'auto' };
-const BAD = /\b(fuck\w*|shit\w*|bitch\w*|cunt|nigg\w*|fag\w*|porn\w*|nudes?|sex\w*|rape\w*|kys|retard\w*|slut\w*|whore)\b/i;
+// ---------- passwords ----------
+const scrypt = (p, salt) => new Promise((ok, bad) => crypto.scrypt(p, salt, 64, (e, k) => e ? bad(e) : ok(k)));
+async function hashPass(p) { const s = crypto.randomBytes(16); return `s1$${s.toString('hex')}$${(await scrypt(p, s)).toString('hex')}`; }
+async function checkPass(p, stored) {
+  if (!stored.startsWith('s1$')) return require('bcryptjs').compare(String(p || ''), stored); // accounts made on the first version
+  const [, s, k] = stored.split('$'); return crypto.timingSafeEqual(await scrypt(String(p || ''), Buffer.from(s, 'hex')), Buffer.from(k, 'hex'));
+}
 
-// ---------- helpers ----------
-let mailer = null;
-if (process.env.SMTP_HOST) mailer = nodemailer.createTransport({ host: process.env.SMTP_HOST, port: +(process.env.SMTP_PORT || 587), secure: process.env.SMTP_PORT === '465', auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS } });
-async function mail(to, subject, html) {
-  if (!mailer) { console.log('[MAIL not configured]', to, subject, html.replace(/<[^>]+>/g, ' ')); return; }
-  await mailer.sendMail({ from: process.env.MAIL_FROM || process.env.SMTP_USER, to, subject, html });
-}
-const mode = u => (u && u.settings && u.settings.safety) || 'auto';
-const flag = s => BAD.test(s || '');
-async function notify(usr, type, body, ref = null) {
-  const [u] = await q('SELECT settings FROM users WHERE id=$1', [usr]); if (!u) return;
-  const s = { ...DEFAULTS, ...u.settings };
-  if (type === 'follow' && !s.notif_follow) return;
-  if (type === 'milestone' && !s.notif_milestone) return;
-  await q('INSERT INTO notifs(usr,type,body,ref) VALUES($1,$2,$3,$4)', [usr, type, body, ref]);
-}
-const tagsOf = s => [...new Set(String(s || '').toLowerCase().split(/[\s,]+/).map(t => t.replace(/^#/, '').replace(/[^a-z0-9_]/g, '')).filter(Boolean))].slice(0, 30);
-let R2 = null;
-if (process.env.R2_BUCKET) {
-  const { S3Client, PutObjectCommand, DeleteObjectCommand } = require('@aws-sdk/client-s3');
-  R2 = { Put: PutObjectCommand, Del: DeleteObjectCommand, bucket: process.env.R2_BUCKET, url: (process.env.R2_PUBLIC_URL || '').replace(/\/$/, ''),
-    c: new S3Client({ region: 'auto', endpoint: `https://${process.env.R2_ACCOUNT_ID}.r2.cloudflarestorage.com`, credentials: { accessKeyId: process.env.R2_ACCESS_KEY_ID, secretAccessKey: process.env.R2_SECRET_ACCESS_KEY } }) };
-}
-async function saveMedia(f) {
-  if (R2) { const key = crypto.randomUUID(); await R2.c.send(new R2.Put({ Bucket: R2.bucket, Key: key, Body: f.buffer, ContentType: f.mimetype })); const [m] = await q('INSERT INTO media(mime,key) VALUES($1,$2) RETURNING id', [f.mimetype, key]); return m.id; }
-  const [m] = await q('INSERT INTO media(mime,data) VALUES($1,$2) RETURNING id', [f.mimetype, f.buffer]); return m.id;
-}
-async function dropMedia(id) { const [m] = await q('DELETE FROM media WHERE id=$1 RETURNING key', [id]); if (m && m.key && R2) await R2.c.send(new R2.Del({ Bucket: R2.bucket, Key: m.key })).catch(() => { }); }
-async function addCreator(usr, creator, d) { await q('INSERT INTO creator_scores(usr,creator,score) VALUES($1,$2,$3) ON CONFLICT (usr,creator) DO UPDATE SET score=creator_scores.score+$3', [usr, creator, d]); }
-async function addScore(usr, tags, d) { if (!tags || !tags.length) return; await q('INSERT INTO tag_scores(usr,tag,score) SELECT $1,t,$3 FROM unnest($2::text[]) t ON CONFLICT (usr,tag) DO UPDATE SET score=tag_scores.score+$3', [usr, tags, d]); }
-const pub = u => ({ id: u.id, username: u.username, display: u.display, pfp: u.pfp, is_staff: u.is_staff, is_admin: u.is_admin, badge: u.badge_label, badge_color: u.badge_color });
-const hrs = n => new Date(Date.now() + n * 36e5);
-const VIS = `(v.owner=$1 OR ((coalesce(u.settings->>'videos_vis','everyone')='everyone' OR (u.settings->>'videos_vis'='followers' AND f1.follower IS NOT NULL) OR (u.settings->>'videos_vis'='friends' AND f1.follower IS NOT NULL AND f2.follower IS NOT NULL)) AND (NOT v.followers_only OR f1.follower IS NOT NULL)))`;
-const VSEL = `SELECT v.id,v.title,v.descr,v.tags,v.comments_on,v.followers_only,v.duration,v.created,v.media,u.id uid,u.username,u.display,u.pfp,u.is_staff,u.is_admin,u.verified,bg.label badge,bg.color badge_color,
+// ---------- slow down repeated tries ----------
+const hits = new Map();
+function limit(key, max, ms) { const now = Date.now(), a = (hits.get(key) || []).filter(t => t > now - ms); if (a.length >= max) no('Too many tries. Wait a few minutes, then try again.', 429); a.push(now); hits.set(key, a); }
+const seenBy = new Map();
+setInterval(() => { const old = Date.now() - 6 * 36e5; for (const [k, a] of hits) if (!a.length || a[a.length - 1] < old) hits.delete(k); for (const [k, t] of seenBy) if (t < old) seenBy.delete(k); }, 6e5).unref();
+
+// ---------- live updates ----------
+const live = new Map();
+const push = (usr, type, data = {}) => (live.get(usr) || []).forEach(r => r.write(`data: ${JSON.stringify({ type, ...data })}\n\n`));
+setInterval(() => live.forEach(s => s.forEach(r => r.write(': hi\n\n'))), 25000).unref();
+
+// ---------- people, visibility, safety ----------
+const USER = a => `json_build_object('id',${a}.id,'username',${a}.username,'display',${a}.display,'verified',${a}.verified,'pfp',(SELECT key FROM media WHERE id=${a}.pfp),'badge',(SELECT json_build_object('label',b.label,'color',b.color) FROM badges b WHERE b.id=${a}.badge AND b.usr=${a}.id))`;
+const VISIBLE = `(v.owner=$1 OR ((coalesce(u.settings->>'videos_vis','everyone')='everyone' OR (u.settings->>'videos_vis'='followers' AND f1.follower IS NOT NULL) OR (u.settings->>'videos_vis'='friends' AND f1.follower IS NOT NULL AND f2.follower IS NOT NULL)) AND (NOT v.followers_only OR f1.follower IS NOT NULL)))`;
+const vis = req => isStaff(req.me) ? '($1::int IS NOT NULL)' : VISIBLE;
+const VIDEO = `SELECT v.id,v.title,v.descr,v.tags,v.comments_on,v.followers_only,v.duration,v.created,v.views,v.owner,mm.key media,mt.key thumb,${USER('u')} "user",
 (SELECT count(*)::int FROM reactions r WHERE r.video=v.id AND r.val=1) likes,(SELECT count(*)::int FROM reactions r WHERE r.video=v.id AND r.val=-1) dislikes,
-(SELECT count(*)::int FROM comments c WHERE c.video=v.id) ccount,(SELECT val FROM reactions r WHERE r.video=v.id AND r.usr=$1) mine,(f1.follower IS NOT NULL) following
-FROM videos v JOIN users u ON u.id=v.owner LEFT JOIN badges bg ON bg.id=u.badge LEFT JOIN follows f1 ON f1.follower=$1 AND f1.followee=v.owner LEFT JOIN follows f2 ON f2.follower=v.owner AND f2.followee=$1`;
-function safeVids(me, rows) {
-  const m = mode(me); if (m === 'off') return rows; const out = [];
-  for (const v of rows) {
-    if (flag(v.title + ' ' + v.descr)) { if (m === 'auto') continue; v.flagged = true; }
-    if (flag(v.display)) { if (m === 'auto') v.display = 'Hidden name'; else v.flagged = true; }
-    out.push(v);
-  }
-  return out;
+(SELECT count(*)::int FROM comments c WHERE c.video=v.id) comments,(SELECT val FROM reactions r WHERE r.video=v.id AND r.usr=$1) mine,(f1.follower IS NOT NULL) following
+FROM videos v JOIN users u ON u.id=v.owner JOIN media mm ON mm.id=v.media LEFT JOIN media mt ON mt.id=v.thumb LEFT JOIN follows f1 ON f1.follower=$1 AND f1.followee=v.owner LEFT JOIN follows f2 ON f2.follower=v.owner AND f2.followee=$1`;
+const isStaff = u => !!u && (u.is_staff || u.is_admin);
+const uid = req => req.me ? req.me.id : 0;
+const mode = req => req.me ? req.me.settings.safety : 'auto';
+// Automatic hides it for good, Ask hides it but sends the original so the viewer can choose to look.
+function person(req, u) {
+  if (!u || u.id === uid(req) || mode(req) === 'off' || !flag(u.username + ' ' + u.display)) return u;
+  if (mode(req) === 'ask') u.real = u.display; u.display = 'Hidden name'; u.hidden = true; return u;
 }
-async function isFriend(a, b) { const r = await q('SELECT count(*)::int n FROM follows WHERE (follower=$1 AND followee=$2) OR (follower=$2 AND followee=$1)', [a, b]); return r[0].n === 2; }
-async function relation(me, other) { const r = await q('SELECT (SELECT count(*) FROM follows WHERE follower=$1 AND followee=$2)::int a,(SELECT count(*) FROM follows WHERE follower=$2 AND followee=$1)::int b', [me, other]); return { f1: !!r[0].a, f2: !!r[0].b }; }
-const allowed = (rule, rel, self) => self || rule === 'everyone' || (rule === 'followers' && rel.f1) || (rule === 'friends' && rel.f1 && rel.f2);
+function textField(req, o, k, owner) {
+  if (owner === uid(req) || mode(req) === 'off' || !flag(o[k])) return true;
+  if (mode(req) === 'auto') return false; o.flagged = true; return true;
+}
+const videos = (req, rows) => rows.filter(v => { person(req, v.user); v.words = v.title + ' ' + v.descr + ' ' + v.tags.join(' '); const keep = textField(req, v, 'words', v.owner); delete v.words; return keep; });
+const relation = async (a, b) => one('SELECT EXISTS(SELECT 1 FROM follows WHERE follower=$1 AND followee=$2) f1,EXISTS(SELECT 1 FROM follows WHERE follower=$2 AND followee=$1) f2', [a, b]);
+const friends = async (a, b) => { const r = await relation(a, b); return r.f1 && r.f2; };
+const allowed = (rule, r, self) => self || rule === 'everyone' || (rule === 'followers' && r.f1) || (rule === 'friends' && r.f1 && r.f2);
+
+async function notify(usr, type, body, o = {}) {
+  const u = await one('SELECT settings FROM users WHERE id=$1', [usr]); if (!u) return;
+  const s = { ...DEFAULTS, ...u.settings }, key = { follow: 'notif_follow', friend: 'notif_friend', milestone: 'notif_milestone', vmilestone: 'notif_video_milestone' }[type];
+  if (key && !s[key]) return;
+  if (o.actor && (type === 'follow' || type === 'friend')) await q("DELETE FROM notifs WHERE usr=$1 AND actor=$2 AND type IN('follow','friend')", [usr, o.actor]);
+  await q('INSERT INTO notifs(usr,type,body,ref,actor,video) VALUES($1,$2,$3,$4,$5,$6)', [usr, type, body, o.ref || null, o.actor || null, o.video || null]);
+  push(usr, 'notif');
+}
+const addTags = (usr, tags, d) => tags.length ? q('INSERT INTO tag_scores(usr,tag,score) SELECT $1,t,$3 FROM unnest($2::text[]) t ON CONFLICT(usr,tag) DO UPDATE SET score=tag_scores.score+$3', [usr, tags, d]) : null;
+const addCreator = (usr, c, d) => usr === c ? null : q('INSERT INTO creator_scores VALUES($1,$2,$3) ON CONFLICT(usr,creator) DO UPDATE SET score=creator_scores.score+$3', [usr, c, d]);
+const learn = (usr, v, d) => v.tags.length ? addTags(usr, v.tags, d) : addCreator(usr, v.owner, d); // untagged videos teach the feed about their creator instead
+
+// ---------- one-time codes ----------
+async function makeCode(usr, kind, payload = null) {
+  const code = String(crypto.randomInt(1e5, 1e6));
+  await q("INSERT INTO codes VALUES($1,$2,$3,$4,0,now()+interval '10 minutes') ON CONFLICT(usr,kind) DO UPDATE SET hash=$3,payload=$4,tries=0,exp=excluded.exp", [usr, kind, sha(usr + kind + code), payload]);
+  return code;
+}
+async function useCode(usr, kind, code) {
+  const c = await one('UPDATE codes SET tries=tries+1 WHERE usr=$1 AND kind=$2 AND exp>now() AND tries<5 RETURNING hash,payload', [usr, kind]);
+  if (!c || c.hash !== sha(usr + kind + String(code || '').trim())) no('That code is wrong or expired.');
+  await q('DELETE FROM codes WHERE usr=$1 AND kind=$2', [usr, kind]); return c;
+}
+const sendCode = (u, code, subject, title) => mail.send(u.email, subject, title, `<p>Enter this code on Endriome. It works for 10 minutes.</p>${mail.code(code)}`, `Your code is ${code}. It works for 10 minutes.`);
+const siteUrl = req => (E.BASE_URL || E.RENDER_EXTERNAL_URL || `${req.protocol}://${req.get('host')}`).replace(/\/+$/, '');
 
 // ---------- app ----------
-const app = express(); app.use(express.json({ limit: '1mb' }));
+const app = express();
+app.set('trust proxy', 1); app.disable('x-powered-by');
+const mediaSrc = media.r2on ? ' ' + new URL(media.r2url).origin : '';
+app.use((req, res, next) => {
+  res.set({ 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'same-origin', 'Permissions-Policy': 'camera=(self),microphone=(self)',
+    'Content-Security-Policy': `default-src 'self';style-src 'self' 'unsafe-inline';img-src 'self' data: blob:${mediaSrc};media-src 'self' blob:${mediaSrc};frame-ancestors 'none';base-uri 'none';form-action 'self'` });
+  next();
+});
+app.get('/healthz', (req, res) => res.send('ok'));
 const api = express.Router();
-async function auth(req, res, next) {
-  req.me = null; const hd = req.headers.authorization;
-  if (hd && hd.startsWith('Bearer ')) {
-    try {
-      const { id, tfa } = jwt.verify(hd.slice(7), SECRET); if (tfa) throw 0;
-      const [u] = await q('SELECT u.*,bg.label badge_label,bg.color badge_color FROM users u LEFT JOIN badges bg ON bg.id=u.badge WHERE u.id=$1', [id]);
-      if (u) { u.restr = await q('SELECT kind,until,reason FROM restr WHERE usr=$1 AND (until IS NULL OR until>now())', [id]); u.settings = { ...DEFAULTS, ...u.settings }; req.me = u; }
-    } catch (e) { }
-  }
-  next();
-}
-const need = (req, res, next) => {
-  if (!req.me) return fail(res, 'Sign in required', 401);
-  const b = req.me.restr.find(r => r.kind === 'blocked');
-  if (b && !(req.method === 'GET' && req.path === '/me')) return res.status(403).json({ error: 'Your account is blocked', blocked: b });
-  next();
-};
-const staff = (req, res, next) => (req.me && (req.me.is_staff || req.me.is_admin)) ? next() : fail(res, 'Staff only', 403);
-const restricted = (u, kind) => u.restr.find(r => r.kind === kind);
-api.use(auth);
+api.use(express.json({ limit: '200kb' }));
+api.use((req, res, next) => { if (req.path.startsWith('/media/')) return next(); res.set('Cache-Control', 'no-store'); next(); });
 
-async function myInfo(u) {
-  const badges = await q('SELECT id,label,color FROM badges WHERE usr=$1', [u.id]);
-  const [n] = await q('SELECT count(*)::int c FROM notifs WHERE usr=$1 AND NOT seen', [u.id]);
-  return { id: u.id, username: u.username, display: u.display, pfp: u.pfp, bio: u.bio, email: u.email, pending_email: u.pending_email, verified: u.verified, theme: u.theme,
-    subjects: u.subjects, settings: u.settings, is_staff: u.is_staff, is_admin: u.is_admin, badge_id: u.badge, badge: u.badge_label, badge_color: u.badge_color, badges, unread: n.c,
-    restr: u.restr, uname_at: u.uname_at, bio_at: u.bio_at };
-}
-const token = (id, extra = {}, exp = '60d') => jwt.sign({ id, ...extra }, SECRET, { expiresIn: exp });
+const cookie = (req, name) => (new RegExp('(?:^|; )' + name + '=([^;]+)').exec(req.headers.cookie || '') || [])[1];
+const setCookie = (req, res, v, age) => res.append('Set-Cookie', `endriome_sid=${v}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${age}${req.secure ? '; Secure' : ''}`);
+async function signIn(req, res, id) { const t = crypto.randomBytes(32).toString('hex'); await q('INSERT INTO sessions VALUES($1,$2)', [sha(t), id]); setCookie(req, res, t, 90 * 86400); }
+api.use((req, res, next) => (async () => {
+  req.me = null; const t = cookie(req, 'endriome_sid'); if (!t) return;
+  const u = await one('SELECT u.* FROM sessions s JOIN users u ON u.id=s.usr WHERE s.hash=$1', [sha(t)]); if (!u) return;
+  u.settings = { ...DEFAULTS, ...u.settings }; u.sid = sha(t);
+  u.restr = await q('SELECT id,kind,until,reason FROM restr WHERE usr=$1 AND (until IS NULL OR until>now()) ORDER BY id', [u.id]); req.me = u;
+})().then(() => next(), next));
+api.use((req, res, next) => { const w = req.me && req.me.restr.find(r => r.kind === 'blocked'); if (w && !['/me', '/logout'].includes(req.path)) return res.status(403).json({ error: 'Your account is blocked.', blocked: true }); next(); });
+const need = (req, res, next) => req.me ? next() : res.status(401).json({ error: 'Create an account or sign in to do that.' });
+const staff = (req, res, next) => isStaff(req.me) ? next() : res.status(403).json({ error: 'Only staff can do that.' });
+const can = kind => (req, res, next) => { if (!req.me) return need(req, res, next); const r = req.me.restr.find(x => x.kind === kind); if (r) return res.status(403).json({ error: `Staff turned off ${{ comments: 'commenting', posting: 'posting', chat: 'chat', stories: 'stories', likes: 'likes', follows: 'following' }[kind]} on your account until ${new Date(r.until).toUTCString().slice(0, 22)} UTC.` }); next(); };
+const getVideo = async (req, id) => await one(`${VIDEO} WHERE v.id=$2 AND ${vis(req)}`, [uid(req), +id || 0]) || no('That video is gone or private.', 404);
 
-// ---------- accounts ----------
-api.get('/subjects', (req, res) => res.json(Object.keys(SUBJ)));
-api.get('/username/:u', h(async (req, res) => {
-  const u = req.params.u; if (!/^[A-Za-z0-9\-_.()]{3,21}$/.test(u)) return res.json({ ok: false, why: 'Use 3-21 letters, numbers, and - _ . ( )' });
-  const r = await q('SELECT 1 FROM users WHERE uname_lc=$1', [u.toLowerCase()]); res.json({ ok: !r.length && u.toLowerCase() !== 'wyre', why: 'That username is taken' });
-}));
+// ---------- sign up and sign in ----------
+const mustUser = u => { if (!nameOk(u)) no('Usernames are 3 to 21 characters: letters, numbers and - _ . ( )'); };
+const mustDisplay = d => { if (len(d) < 1 || len(d) > 24 || !d.trim()) no('Display names are 1 to 24 characters.'); };
+const mustPass = p => { if (typeof p !== 'string' || p.length < 8 || p.length > 200) no('Use at least 8 characters for your password.'); };
+const taken = async (u, id = 0) => RESERVED.includes(u.toLowerCase()) || !!(await one('SELECT 1 x FROM users WHERE uname_lc=$1 AND id<>$2', [u.toLowerCase(), id]));
+api.get('/subjects', (req, res) => res.json(SUBJ));
+api.get('/username', h(async req => { mustUser(req.query.u); return { ok: !(await taken(req.query.u)) }; }));
 api.post('/signup', h(async (req, res) => {
-  const { username, display, password, subjects, theme } = req.body;
-  if (!/^[A-Za-z0-9\-_.()]{3,21}$/.test(username || '')) return fail(res, 'Invalid username');
-  if (username.toLowerCase() === 'wyre') return fail(res, 'That username is reserved');
-  const dl = [...String(display || '')].length; if (dl < 1 || dl > 24) return fail(res, 'Display name must be 1-24 characters');
-  if (!password || password.length < 8) return fail(res, 'Password must be at least 8 characters');
-  if (!Array.isArray(subjects) || new Set(subjects).size !== 6 || subjects.some(s => !SUBJ[s])) return fail(res, 'Pick exactly 6 subjects');
-  if (await q('SELECT 1 FROM users WHERE uname_lc=$1', [username.toLowerCase()]).then(r => r.length)) return fail(res, 'That username is taken');
-  const [u] = await q('INSERT INTO users(username,uname_lc,display,pass,subjects,theme) VALUES($1,$2,$3,$4,$5,$6) RETURNING id', [username, username.toLowerCase(), display, await bcrypt.hash(password, 10), subjects, theme === 'light' ? 'light' : 'dark']);
-  res.json({ token: token(u.id) });
+  const { username, display, password, confirm, subjects, theme } = req.body;
+  mustUser(username); mustDisplay(String(display || '')); mustPass(password); if (password !== confirm) no('The two passwords do not match.');
+  if (!Array.isArray(subjects) || subjects.length !== 6 || new Set(subjects).size !== 6 || subjects.some(s => !Object.hasOwn(SUBJ, s))) no('Pick exactly 6 subjects.');
+  if (await taken(username)) no('That username is taken.'); limit('signup' + req.ip, 8, 36e5);
+  const u = await one('INSERT INTO users(username,uname_lc,display,pass,subjects,theme) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING RETURNING id', [username, username.toLowerCase(), display, await hashPass(password), subjects, theme === 'light' ? 'light' : 'dark']);
+  if (!u) no('That username is taken.'); await signIn(req, res, u.id); return OK;
 }));
+const pending = new Map(); // sign-ins waiting for an emailed code
 api.post('/login', h(async (req, res) => {
-  const { username, password } = req.body; const [u] = await q('SELECT * FROM users WHERE uname_lc=$1', [String(username || '').toLowerCase()]);
-  if (!u || !(await bcrypt.compare(password || '', u.pass))) return fail(res, 'Wrong username or password', 401);
-  const s = { ...DEFAULTS, ...u.settings };
-  if (s.twostep && u.verified && u.email) {
-    const code = String(crypto.randomInt(100000, 1000000));
-    await q('UPDATE users SET tfa_code=$1,tfa_exp=$2 WHERE id=$3', [await bcrypt.hash(code, 8), new Date(Date.now() + 10 * 60000), u.id]);
-    await mail(u.email, 'Your Wyre login code', `<p>Your Wyre login code is <b>${code}</b>. It expires in 10 minutes.</p>`);
-    return res.json({ need2fa: true, tmp: token(u.id, { tfa: true }, '10m') });
+  const name = String(req.body.username || '').trim().toLowerCase(); limit('login' + req.ip, 30, 9e5); limit('login' + name, 12, 9e5);
+  const u = await one('SELECT * FROM users WHERE uname_lc=$1', [name]);
+  if (!u || !(await checkPass(req.body.password, u.pass))) no('Wrong username or password.', 401);
+  if (u.settings.twostep && u.verified && u.email) {
+    await sendCode(u, await makeCode(u.id, 'login'), 'Your Endriome sign-in code', 'Sign in to Endriome');
+    const t = crypto.randomBytes(24).toString('hex'); pending.set(t, u.id); setTimeout(() => pending.delete(t), 6e5).unref();
+    return { twostep: t };
   }
-  res.json({ token: token(u.id) });
+  await signIn(req, res, u.id); return OK;
 }));
-api.post('/login/2fa', h(async (req, res) => {
-  let id; try { const t = jwt.verify(req.body.tmp, SECRET); if (!t.tfa) throw 0; id = t.id; } catch (e) { return fail(res, 'Session expired, sign in again', 401); }
-  const [u] = await q('SELECT * FROM users WHERE id=$1', [id]);
-  if (!u || !u.tfa_code || u.tfa_exp < new Date() || !(await bcrypt.compare(String(req.body.code || ''), u.tfa_code))) return fail(res, 'Wrong or expired code', 401);
-  await q('UPDATE users SET tfa_code=NULL WHERE id=$1', [id]); res.json({ token: token(id) });
+api.post('/login/code', h(async (req, res) => { const id = pending.get(req.body.ticket) || no('That took too long. Sign in again.', 401); await useCode(id, 'login', req.body.code); pending.delete(req.body.ticket); await signIn(req, res, id); return OK; }));
+api.post('/logout', h(async (req, res) => { if (req.me) await q('DELETE FROM sessions WHERE hash=$1', [req.me.sid]); setCookie(req, res, '', 0); return OK; }));
+api.post('/forgot', h(async req => {
+  limit('forgot' + req.ip, 5, 36e5); const u = await one('SELECT id,email,verified FROM users WHERE uname_lc=$1', [String(req.body.username || '').trim().toLowerCase()]);
+  if (u && u.verified) await sendCode(u, await makeCode(u.id, 'reset'), 'Reset your Endriome password', 'Reset your password'); return OK;
 }));
-api.get('/me', need, h(async (req, res) => res.json(await myInfo(req.me))));
-api.put('/me/theme', need, h(async (req, res) => { await q('UPDATE users SET theme=$1 WHERE id=$2', [req.body.theme === 'light' ? 'light' : 'dark', req.me.id]); res.json({ ok: true }); }));
-api.put('/me/settings', need, h(async (req, res) => {
-  const ok = { videos_vis: ['everyone', 'followers', 'friends'], story_vis: ['everyone', 'followers', 'friends'], safety: ['auto', 'ask', 'off'] }; const bools = ['notif_follow', 'notif_milestone', 'group_req', 'twostep'];
-  const s = { ...req.me.settings };
+api.post('/reset', h(async (req, res) => {
+  limit('reset' + req.ip, 10, 36e5); mustPass(req.body.password); const u = await one('SELECT id FROM users WHERE uname_lc=$1', [String(req.body.username || '').trim().toLowerCase()]) || no('That code is wrong or expired.');
+  await useCode(u.id, 'reset', req.body.code); await q('UPDATE users SET pass=$1 WHERE id=$2', [await hashPass(req.body.password), u.id]); await q('DELETE FROM sessions WHERE usr=$1', [u.id]); await signIn(req, res, u.id); return OK;
+}));
+
+// ---------- my account ----------
+api.get('/me', h(async req => {
+  const u = req.me; if (!u) return null;
+  const x = await one(`SELECT ${USER('u')} me,(SELECT count(*)::int FROM notifs WHERE usr=u.id AND NOT seen) unread,
+    (SELECT count(*)::int FROM members m WHERE m.usr=u.id AND (m.status='pending' OR EXISTS(SELECT 1 FROM messages x WHERE x.thread=m.thread AND x.id>m.last_read AND x.sender<>u.id))) chats,
+    (SELECT coalesce(json_agg(json_build_object('id',id,'label',label,'color',color) ORDER BY id),'[]') FROM badges WHERE usr=u.id) badges FROM users u WHERE u.id=$1`, [u.id]);
+  return { ...x.me, bio: u.bio, email: u.email, pending_email: u.pending_email, theme: u.theme, subjects: u.subjects, settings: u.settings, staff: isStaff(u), admin: u.is_admin, badges: x.badges, badge_id: u.badge, unread: x.unread, chats: x.chats, restr: u.restr,
+    username_next: u.uname_at && +new Date(u.uname_at) + TWO_WEEKS, bio_next: u.bio_at && +new Date(u.bio_at) + TWO_WEEKS, max_mb: Math.round(media.maxBytes / 1048576) };
+}));
+api.put('/me/theme', need, h(async req => { await q('UPDATE users SET theme=$1 WHERE id=$2', [req.body.theme === 'light' ? 'light' : 'dark', req.me.id]); return OK; }));
+api.put('/me/subjects', need, h(async req => { const s = req.body.subjects; if (!Array.isArray(s) || new Set(s).size !== 6 || s.length !== 6 || s.some(x => !Object.hasOwn(SUBJ, x))) no('Pick exactly 6 subjects.'); await q('UPDATE users SET subjects=$1 WHERE id=$2', [s, req.me.id]); return OK; }));
+api.put('/me/settings', need, h(async req => {
+  const s = { ...req.me.settings }, who = ['everyone', 'followers', 'friends'], picks = { videos_vis: who, story_vis: who, safety: ['auto', 'ask', 'off'] };
   for (const [k, v] of Object.entries(req.body)) {
-    if (ok[k] && ok[k].includes(v)) s[k] = v;
-    else if (bools.includes(k) && typeof v === 'boolean') { if (k === 'twostep' && v && !req.me.verified) return fail(res, 'Verify your email first'); s[k] = v; }
+    if (picks[k]) { if (!picks[k].includes(v)) no('That option does not exist.'); s[k] = v; }
+    else if (typeof DEFAULTS[k] === 'boolean' && typeof v === 'boolean') { if (k === 'twostep' && v && !req.me.verified) no('Verify your email first, in Site Settings.'); s[k] = v; }
   }
-  await q('UPDATE users SET settings=$1 WHERE id=$2', [s, req.me.id]); res.json(s);
+  await q('UPDATE users SET settings=$1 WHERE id=$2', [s, req.me.id]); return s;
 }));
-api.put('/me/profile', need, upload.single('pfp'), h(async (req, res) => {
-  const u = req.me, b = req.body;
-  if (b.display !== undefined) { const l = [...b.display].length; if (l < 1 || l > 24) return fail(res, 'Display name must be 1-24 characters'); await q('UPDATE users SET display=$1 WHERE id=$2', [b.display, u.id]); }
-  if (req.file) { if (!/^image\//.test(req.file.mimetype)) return fail(res, 'Profile picture must be an image'); await q('UPDATE users SET pfp=$1 WHERE id=$2', [await saveMedia(req.file), u.id]); }
-  if (b.bio !== undefined && b.bio !== u.bio) {
-    if (u.bio_at && Date.now() - new Date(u.bio_at) < 14 * 864e5) return fail(res, 'You can change your bio once every 2 weeks');
-    if (b.bio.length > 300) return fail(res, 'Bio is 300 characters max');
-    await q('UPDATE users SET bio=$1,bio_at=now() WHERE id=$2', [b.bio, u.id]);
+const myMedia = async (req, id, kind) => { const m = await one('SELECT id,mime FROM media WHERE id=$1 AND owner=$2', [+id || 0, req.me.id]); if (!m || !m.mime.startsWith(kind)) no(kind === 'video/' ? 'Choose a video.' : 'Choose a picture.'); return m; };
+api.put('/me/profile', need, h(async req => {
+  const u = req.me, b = req.body, set = {};
+  if (b.display !== undefined && b.display !== u.display) { mustDisplay(String(b.display)); set.display = b.display; }
+  if (b.pfp !== undefined) set.pfp = b.pfp === null ? null : (await myMedia(req, b.pfp, 'image/')).id;
+  if (b.bio !== undefined && b.bio !== u.bio) { if (u.bio_at && Date.now() - new Date(u.bio_at) < TWO_WEEKS) no('You can change your bio once every 2 weeks.'); if (len(b.bio) > 200) no('Bios can be up to 200 characters.'); set.bio = b.bio; set.bio_at = new Date(); }
+  if (b.username !== undefined && b.username !== u.username) {
+    if (u.is_admin) no('The Endriome account keeps its username.'); if (u.uname_at && Date.now() - new Date(u.uname_at) < TWO_WEEKS) no('You can change your username once every 2 weeks.');
+    mustUser(b.username); if (await taken(b.username, u.id)) no('That username is taken.'); set.username = b.username; set.uname_lc = b.username.toLowerCase(); set.uname_at = new Date();
   }
-  if (b.username && b.username !== u.username) {
-    if (u.uname_at && Date.now() - new Date(u.uname_at) < 14 * 864e5) return fail(res, 'You can change your username once every 2 weeks');
-    if (!/^[A-Za-z0-9\-_.()]{3,21}$/.test(b.username) || b.username.toLowerCase() === 'wyre') return fail(res, 'Invalid username');
-    const t = await q('SELECT id FROM users WHERE uname_lc=$1 AND id<>$2', [b.username.toLowerCase(), u.id]); if (t.length) return fail(res, 'That username is taken');
-    await q('UPDATE users SET username=$1,uname_lc=$2,uname_at=now() WHERE id=$3', [b.username, b.username.toLowerCase(), u.id]);
-  }
-  res.json({ ok: true });
+  const k = Object.keys(set); if (k.length) await q(`UPDATE users SET ${k.map((x, i) => `${x}=$${i + 2}`).join(',')} WHERE id=$1`, [u.id, ...Object.values(set)]); return OK;
 }));
-api.put('/me/password', need, h(async (req, res) => {
-  if (!req.me.verified) return fail(res, 'Verify your email before changing your password');
-  if (!(await bcrypt.compare(req.body.current || '', req.me.pass))) return fail(res, 'Current password is wrong');
-  if (!req.body.next || req.body.next.length < 8) return fail(res, 'New password must be at least 8 characters');
-  await q('UPDATE users SET pass=$1 WHERE id=$2', [await bcrypt.hash(req.body.next, 10), req.me.id]); res.json({ ok: true });
+api.put('/me/badge', need, h(async req => {
+  const id = req.body.id; if (id !== null && !(await one('SELECT 1 x FROM badges WHERE id=$1 AND usr=$2', [+id || 0, req.me.id]))) no('You do not have that badge.');
+  await q('UPDATE users SET badge=$1,settings=$2 WHERE id=$3', [id, { ...req.me.settings, no_badge: id === null }, req.me.id]); return OK;
 }));
-api.post('/me/email', need, h(async (req, res) => {
-  const email = String(req.body.email || '').trim().toLowerCase(); if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return fail(res, 'Enter a valid email');
-  if (req.me.verified && req.me.email) { if (!(await bcrypt.compare(req.body.password || '', req.me.pass))) return fail(res, 'Enter your password to change a verified email'); }
-  const t = crypto.randomBytes(24).toString('hex'); await q('UPDATE users SET pending_email=$1,verify_token=$2 WHERE id=$3', [email, t, req.me.id]);
-  await mail(email, 'Verify your Wyre account', `<p>Hi ${req.me.username}, confirm your email for Wyre:</p><p><a href="${BASE}/api/verify?t=${t}">Verify my account</a></p>`);
-  res.json({ ok: true });
+api.post('/me/email', need, h(async req => { // first email, or a change that was confirmed with a code sent to the old one
+  const email = str(req.body.email, 200).toLowerCase(); if (!/^[^@\s<>"]+@[^@\s<>"]+\.[^@\s<>"]+$/.test(email)) no('Enter a real email address.');
+  limit('email' + req.me.id, 6, 36e5);
+  if (req.me.verified) await useCode(req.me.id, 'account', req.body.code);
+  if (await one('SELECT 1 x FROM users WHERE email=$1 AND verified AND id<>$2', [email, req.me.id])) no('Another account already uses that email.');
+  const t = crypto.randomBytes(24).toString('hex'); await q('UPDATE users SET pending_email=$1,verify_token=$2 WHERE id=$3', [email, sha(t), req.me.id]);
+  const link = `${siteUrl(req)}/verify/${t}`;
+  const sent = await mail.send(email, 'Verify your Endriome account', 'Verify your account', `<p>Hi @${req.me.username.replace(/[<>&"]/g, '')}, confirm this is your email to finish verifying your account.</p><p>${mail.button(link, 'Verify my account')}</p>`, `Open this link to verify your account: ${link}`);
+  return { sent };
 }));
-api.get('/verify', h(async (req, res) => {
-  const [u] = await q('SELECT id,pending_email FROM users WHERE verify_token=$1', [String(req.query.t || '')]);
-  if (!u) return res.status(400).send('<h2 style="font-family:sans-serif">This link is invalid or already used.</h2>');
-  await q('UPDATE users SET email=pending_email,pending_email=NULL,verified=true,verify_token=NULL WHERE id=$1', [u.id]);
-  res.send('<body style="font-family:sans-serif;text-align:center;padding:60px;background:#120a24;color:#fff"><h2>Your Wyre account is verified.</h2><p><a style="color:#a78bfa" href="/">Return to Wyre</a></p></body>');
+api.post('/verify', h(async req => {
+  const u = await one('SELECT id,pending_email FROM users WHERE verify_token=$1', [sha(String(req.body.token || ''))]) || no('This link was already used or is out of date.');
+  if (await one('SELECT 1 x FROM users WHERE email=$1 AND verified AND id<>$2', [u.pending_email, u.id])) no('Another account already uses that email.');
+  await q('UPDATE users SET email=pending_email,pending_email=NULL,verified=true,verify_token=NULL WHERE id=$1', [u.id]); return OK;
 }));
-api.put('/me/badge', need, h(async (req, res) => {
-  if (req.body.id === null) await q('UPDATE users SET badge=NULL WHERE id=$1', [req.me.id]);
-  else { const b = await q('SELECT 1 FROM badges WHERE id=$1 AND usr=$2', [req.body.id, req.me.id]); if (!b.length) return fail(res, 'Badge not found'); await q('UPDATE users SET badge=$1 WHERE id=$2', [req.body.id, req.me.id]); }
-  res.json({ ok: true });
+api.post('/me/code', need, h(async req => { if (!req.me.verified) no('Verify your email first, in Site Settings.'); limit('code' + req.me.id, 5, 36e5); return { sent: await sendCode(req.me, await makeCode(req.me.id, 'account'), 'Your Endriome security code', 'Confirm it is you') }; }));
+api.put('/me/password', need, h(async req => {
+  if (!req.me.verified) no('Verify your email first, in Site Settings.'); mustPass(req.body.password); await useCode(req.me.id, 'account', req.body.code);
+  await q('UPDATE users SET pass=$1 WHERE id=$2', [await hashPass(req.body.password), req.me.id]); await q('DELETE FROM sessions WHERE usr=$1 AND hash<>$2', [req.me.id, req.me.sid]); return OK;
+}));
+api.post('/me/delete', need, h(async (req, res) => { if (req.me.is_admin) no('The Endriome account cannot be deleted.'); limit('del' + req.me.id, 5, 36e5); if (!(await checkPass(req.body.password, req.me.pass))) no('Wrong password.'); await q('DELETE FROM users WHERE id=$1', [req.me.id]); setCookie(req, res, '', 0); return OK; }));
+
+// ---------- files ----------
+api.post('/media', need, h(async req => { limit('up' + req.me.id, 80, 36e5); return media.save(req, req.me.id); }));
+api.get('/media/:key', h((req, res) => media.serve(req, res)));
+
+// ---------- discover ----------
+const people = (req, rows) => rows.map(r => person(req, r.user));
+api.get('/tags/top', h(() => q('SELECT t tag,count(*)::int n FROM videos,unnest(tags) t GROUP BY t ORDER BY n DESC,t LIMIT 50').then(r => r.filter(t => !flag(t.tag)))));
+api.get('/tags/count', h(async req => { const tag = tagsOf(req.query.tag)[0]; return tag ? { tag, n: (await one('SELECT count(*)::int n FROM videos WHERE tags @> ARRAY[$1]::text[]', [tag])).n } : { n: 0 }; }));
+api.get('/discover', h(async req => ({
+  tags: (await q("SELECT t tag,count(*)::int n,sum(v.views)::int views FROM videos v,unnest(tags) t WHERE NOT followers_only GROUP BY t ORDER BY count(*) FILTER(WHERE created>now()-interval '7 days') DESC,n DESC,t LIMIT 12")).filter(t => !flag(t.tag)).slice(0, 8),
+  creators: people(req, await q(`SELECT ${USER('u')} "user" FROM users u WHERE u.id<>$1 AND NOT EXISTS(SELECT 1 FROM follows WHERE follower=$1 AND followee=u.id) ORDER BY (SELECT count(*) FROM follows WHERE followee=u.id) DESC,u.id DESC LIMIT 5`, [uid(req)])),
+  stories: req.me ? people(req, await q(`SELECT ${USER('u')} "user" FROM follows f JOIN users u ON u.id=f.followee LEFT JOIN follows b ON b.follower=u.id AND b.followee=$1 WHERE f.follower=$1 AND (coalesce(u.settings->>'story_vis','everyone')<>'friends' OR b.follower IS NOT NULL) AND EXISTS(SELECT 1 FROM stories s WHERE s.usr=u.id AND s.created>=date_trunc('month',now())) ORDER BY (SELECT max(id) FROM stories WHERE usr=u.id) DESC LIMIT 20`, [req.me.id])) : []
+})));
+api.get('/search/users', h(async req => people(req, await q(`SELECT ${USER('u')} "user" FROM users u WHERE u.username ILIKE $1 OR u.display ILIKE $1 ORDER BY (SELECT count(*) FROM follows WHERE followee=u.id) DESC,u.username LIMIT 30`, ['%' + str(req.query.q, 60).replace(/^@/, '').replace(/[%_\\]/g, '\\$&') + '%'])).filter(u => !(u.hidden && mode(req) === 'auto'))));
+api.get('/search/videos', h(async req => {
+  const s = str(req.query.q, 100), subj = Object.hasOwn(SUBJ, req.query.subject || '') ? SUBJ[req.query.subject] : null;
+  if (!s && !subj) return [];
+  return videos(req, await q(`${VIDEO} WHERE ${vis(req)} AND (($2<>'' AND v.title ILIKE $2) OR v.tags && $3::text[]) ORDER BY v.created DESC LIMIT 60`, [uid(req), s && !s.startsWith('#') ? '%' + s.replace(/[%_\\]/g, '\\$&') + '%' : '', subj || tagsOf(s)]));
 }));
 
-// ---------- media ----------
-api.get('/media/:id', h(async (req, res) => {
-  const id = +req.params.id; const [m] = await q('SELECT mime,key,octet_length(data) len FROM media WHERE id=$1', [id]); if (!m) return res.sendStatus(404);
-  if (m.key && R2) return res.set('Cache-Control', 'public,max-age=86400').redirect(302, R2.url + '/' + m.key);
-  let s = 0, e = m.len - 1; const r = req.headers.range;
-  if (r) { const mm = /bytes=(\d*)-(\d*)/.exec(r); if (mm && mm[1]) s = +mm[1]; e = mm && mm[2] ? Math.min(+mm[2], e) : Math.min(s + 2 * 1024 * 1024 - 1, e); if (s > e) return res.sendStatus(416); }
-  const [c] = await q('SELECT substring(data from $2 for $3) d FROM media WHERE id=$1', [id, s + 1, e - s + 1]);
-  res.status(r ? 206 : 200).set({ 'Content-Type': m.mime, 'Accept-Ranges': 'bytes', 'Content-Length': e - s + 1, 'Cache-Control': 'public,max-age=86400', ...(r ? { 'Content-Range': `bytes ${s}-${e}/${m.len}` } : {}) }).end(c.d);
-}));
-
-// ---------- tags & videos ----------
-api.get('/tags/top', h(async (req, res) => res.json(await q('SELECT t tag,count(*)::int n FROM videos,unnest(tags) t GROUP BY t ORDER BY n DESC LIMIT 50'))));
-api.get('/tags/count', h(async (req, res) => { const t = tagsOf(req.query.tag)[0]; if (!t) return res.json({ n: 0 }); const [r] = await q('SELECT count(*)::int n FROM videos WHERE $1=ANY(tags)', [t]); res.json({ tag: t, n: r.n }); }));
-api.post('/videos', need, upload.single('file'), h(async (req, res) => {
-  const b = req.body, f = req.file;
-  if (restricted(req.me, 'posting')) return fail(res, 'Posting is disabled on your account right now', 403);
-  if (!f || !/^video\//.test(f.mimetype)) return fail(res, 'Choose a video file');
-  const d = +b.duration; if (!(d >= 2 && d <= 560)) return fail(res, 'Videos must be 2 to 560 seconds long');
-  const title = String(b.title || '').trim(); if (!title || title.length > 100) return fail(res, 'A name (up to 100 characters) is required');
-  const [v] = await q('INSERT INTO videos(owner,media,title,descr,tags,comments_on,followers_only,duration) VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id',
-    [req.me.id, await saveMedia(f), title, String(b.descr || '').slice(0, 2000), tagsOf(b.tags), b.comments_on !== 'false', b.followers_only === 'true', d]);
-  res.json({ id: v.id });
-}));
-api.get('/videos/:id', h(async (req, res) => {
-  const me = req.me ? req.me.id : 0; const r = await q(`${VSEL} WHERE v.id=$2 AND ${VIS}`, [me, +req.params.id]); if (!r.length) return fail(res, 'Video not found', 404); res.json(safeVids(req.me, r)[0] || null);
-}));
-api.delete('/videos/:id', need, h(async (req, res) => {
-  const [v] = await q('SELECT owner,media FROM videos WHERE id=$1', [+req.params.id]); if (!v) return fail(res, 'Not found', 404);
-  if (v.owner !== req.me.id && !req.me.is_staff && !req.me.is_admin) return fail(res, 'Not allowed', 403);
-  await q('DELETE FROM videos WHERE id=$1', [+req.params.id]); await dropMedia(v.media); res.json({ ok: true });
-}));
-api.get('/feed', h(async (req, res) => {
-  const me = req.me ? req.me.id : 0, qs = String(req.query.q || '').trim(), ex = String(req.query.exclude || '').split(',').map(Number).filter(Boolean);
-  if (qs) { const t = tagsOf(qs)[0] || ''; return res.json(safeVids(req.me, await q(`${VSEL} WHERE ${VIS} AND (v.title ILIKE $2 OR $3=ANY(v.tags)) ORDER BY v.created DESC LIMIT 40`, [me, '%' + qs.replace(/[%_]/g, '') + '%', t]))); }
-  let rows = await q(`${VSEL} WHERE ${VIS} AND NOT (v.id=ANY($2::int[])) ORDER BY v.created DESC LIMIT 300`, [me, ex]);
-  const mt = {}, cs = {}, seen = new Set(), st = new Set(), rnd = (a, b) => a + Math.floor(Math.random() * (b - a + 1));
-  if (req.me) { (await q('SELECT tag,score FROM tag_scores WHERE usr=$1', [me])).forEach(r => mt[r.tag] = r.score); (await q('SELECT creator,score FROM creator_scores WHERE usr=$1', [me])).forEach(r => cs[r.creator] = r.score); (await q('SELECT video FROM views WHERE usr=$1', [me])).forEach(r => seen.add(r.video)); req.me.subjects.forEach(s => (SUBJ[s] || []).forEach(t => st.add(t))); }
+// ---------- the feed ----------
+const rnd = (a, b) => a + Math.floor(Math.random() * (b - a + 1)), clamp = (n, a, b) => Math.max(a, Math.min(b, n));
+const TAG_SUBJ = {}; for (const [s, ts] of Object.entries(SUBJ)) ts.forEach(t => (TAG_SUBJ[t] ||= []).push(s));
+api.post('/feed', h(async req => {
+  const me = uid(req), skip = (Array.isArray(req.body.skip) ? req.body.skip : []).map(Number).filter(Number.isInteger).slice(-2000), tab = req.body.tab;
+  const base = `${VIDEO} WHERE ${vis(req)} AND NOT(v.id=ANY($2::int[]))`;
+  if (tab === 'following') return req.me ? videos(req, await q(`${base} AND f1.follower IS NOT NULL ORDER BY v.created DESC LIMIT 12`, [me, skip])) : [];
+  if (tab === 'trending') return videos(req, await q(`SELECT * FROM (${base}) z ORDER BY (likes*3+comments*4+views*0.5+1)/power(extract(epoch FROM now()-created)/3600+4,1.1) DESC LIMIT 12`, [me, skip]));
+  let pool = videos(req, await q(`${base} AND v.owner<>$1 ORDER BY v.created DESC LIMIT 400`, [me, skip]));
+  if (!pool.length && me) pool = videos(req, await q(`${base} ORDER BY v.created DESC LIMIT 100`, [me, skip])); // only your own videos are left
+  if (!req.me) return pool.map(v => ({ v, s: Math.random() * 2 + Math.log2(2 + v.likes) + 3 / (1 + (Date.now() - v.created) / DAY) })).sort((a, b) => b.s - a.s).slice(0, 12).map(x => x.v);
+  const tag = {}, subj = {}, creator = {}, seen = new Set((await q('SELECT video FROM views WHERE usr=$1', [me])).map(r => r.video));
+  for (const r of await q('SELECT tag,score FROM tag_scores WHERE usr=$1', [me])) { tag[r.tag] = r.score; (TAG_SUBJ[r.tag] || []).forEach(s => subj[s] = (subj[s] || 0) + r.score); }
+  for (const r of await q('SELECT creator,score FROM creator_scores WHERE usr=$1', [me])) creator[r.creator] = r.score;
   const tagged = [], plain = [];
-  rows.forEach(v => {
-    const age = (Date.now() - new Date(v.created)) / 36e5; let s = Math.random() * 1.5 + 3 / (1 + age / 24);
-    if (req.me) { s += Math.max(-3, Math.min(cs[v.uid] || 0, 10)) * .8; if (seen.has(v.id)) s -= 6; v.tags.forEach(t => { s += Math.max(-3, Math.min(mt[t] || 0, 10)) * .6; if (st.has(t)) s += 2.5; }); }
-    if (v.verified && age < 2) s *= 1.2; v._s = s; (req.me && !v.tags.length ? plain : tagged).push(v);
-  });
-  tagged.sort((a, b) => b._s - a._s); plain.sort((a, b) => b._s - a._s);
-  let out = tagged.slice(0, 12);
-  if (req.me && !out.length) out = plain.slice(0, 12);                       // no tagged videos at all: fall back to untagged
-  else if (req.me && plain.length) {                                          // otherwise 1 untagged video every 6-12 videos
-    let pos = Math.max(0, rnd(6, 12) - (+req.query.since || 0)), pi = 0;
-    while (pos <= out.length && pi < plain.length) { plain[pi].explore = true; out.splice(pos, 0, plain[pi++]); pos += rnd(6, 12) + 1; }
+  for (const v of pool) {
+    const age = (Date.now() - v.created) / 36e5; let s = 3 + Math.random() * 1.5 + 3 / (1 + age / 24) + clamp(creator[v.owner] || 0, -4, 10) * .8;
+    for (const x of new Set(v.tags.flatMap(t => TAG_SUBJ[t] || []))) s += (req.me.subjects.includes(x) ? 2.5 : 0) + clamp(subj[x] || 0, -5, 15) * .12; // major groups
+    for (const t of v.tags) s += clamp(tag[t] || 0, -4, 10) * .6;                                                                              // every tag is its own minor group
+    if (v.user.verified && age < 2) s += Math.abs(s) * .2;                                                                                     // verified creators: +20% for 2 hours
+    if (seen.has(v.id)) s -= 12;
+    (v.tags.length ? tagged : plain).push({ v, s });
   }
-  res.json(safeVids(req.me, out));
+  const order = a => a.sort((x, y) => y.s - x.s).map(x => x.v), T = order(tagged), P = order(plain);
+  if (!T.length) return P.slice(0, 12); // nothing tagged to show, so use untagged videos
+  const out = T.slice(0, 12); let at = Math.max(0, rnd(6, 12) - clamp(+req.body.since || 0, 0, 12)); // 1 untagged video after every 6 to 12
+  while (at <= out.length && P.length) { out.splice(at, 0, { ...P.shift(), wild: true }); at += rnd(6, 12) + 1; }
+  return out;
 }));
-api.post('/videos/:id/react', need, h(async (req, res) => {
-  const id = +req.params.id, val = +req.body.val === -1 ? -1 : 1; const [v] = await q('SELECT tags,owner FROM videos WHERE id=$1', [id]); if (!v) return fail(res, 'Not found', 404); const cr = d => v.tags.length ? null : addCreator(req.me.id, v.owner, d);
-  const [old] = await q('SELECT val FROM reactions WHERE usr=$1 AND video=$2', [req.me.id, id]);
-  if (old && old.val === val) { await q('DELETE FROM reactions WHERE usr=$1 AND video=$2', [req.me.id, id]); await addScore(req.me.id, v.tags, -val * 2); await cr(-val * 2); }
-  else { await q('INSERT INTO reactions VALUES($1,$2,$3) ON CONFLICT (usr,video) DO UPDATE SET val=$3', [req.me.id, id, val]); await addScore(req.me.id, v.tags, val * 2 - (old ? old.val * 2 : 0)); await cr(val * 2 - (old ? old.val * 2 : 0)); }
-  const [c] = await q('SELECT (SELECT count(*)::int FROM reactions WHERE video=$1 AND val=1) likes,(SELECT count(*)::int FROM reactions WHERE video=$1 AND val=-1) dislikes,(SELECT val FROM reactions WHERE video=$1 AND usr=$2) mine', [id, req.me.id]); res.json(c);
+
+// ---------- videos ----------
+api.post('/videos', can('posting'), h(async req => {
+  const b = req.body, d = +b.duration, title = str(b.title, 101); if (!title) no('Give your video a name.'); if (len(title) > 100) no('Names can be up to 100 characters.');
+  if (!(d >= 2 && d <= 560.5)) no('Videos must be 2 to 560 seconds long.');
+  const m = await myMedia(req, b.media, 'video/'), t = b.thumb ? await myMedia(req, b.thumb, 'image/') : null;
+  return one('INSERT INTO videos(owner,media,thumb,title,descr,tags,comments_on,followers_only,duration) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id', [req.me.id, m.id, t && t.id, title, str(b.descr, 2000), tagsOf(b.tags), b.comments_on !== false, b.followers_only === true, d]);
 }));
-api.post('/videos/:id/view', need, h(async (req, res) => {
-  const id = +req.params.id, pct = Math.max(0, Math.min(1, +req.body.pct || 0)); const [v] = await q('SELECT tags,owner FROM videos WHERE id=$1', [id]); if (!v) return res.json({});
-  const [r] = await q('INSERT INTO views(usr,video,pct) VALUES($1,$2,$3) ON CONFLICT (usr,video) DO UPDATE SET pct=greatest(views.pct,$3) RETURNING pct,counted', [req.me.id, id, pct]);
-  if (r.pct >= .65 && !r.counted) { await q('UPDATE views SET counted=true WHERE usr=$1 AND video=$2', [req.me.id, id]); await addScore(req.me.id, v.tags, 1); if (!v.tags.length) await addCreator(req.me.id, v.owner, 1); }
-  res.json({});
+api.get('/videos/:id', h(async req => videos(req, [await getVideo(req, req.params.id)])[0] || no('Safety Mode is hiding this video.', 403)));
+api.put('/videos/:id', need, h(async req => {
+  const b = req.body, v = await getVideo(req, req.params.id); if (v.owner !== req.me.id) no('Only the creator can edit this.', 403); const title = str(b.title, 100); if (!title) no('Give your video a name.');
+  await q('UPDATE videos SET title=$2,descr=$3,tags=$4,comments_on=$5,followers_only=$6 WHERE id=$1', [v.id, title, str(b.descr, 2000), tagsOf(b.tags), !!b.comments_on, !!b.followers_only]); return getVideo(req, v.id);
+}));
+api.delete('/videos/:id', need, h(async req => { const v = await getVideo(req, req.params.id); if (v.owner !== req.me.id && !isStaff(req.me)) no('Only the creator can delete this.', 403); await q('DELETE FROM videos WHERE id=$1', [v.id]); return OK; }));
+api.post('/videos/:id/react', can('likes'), h(async req => {
+  const v = await getVideo(req, req.params.id), val = req.body.val === -1 ? -1 : 1, next = v.mine === val ? 0 : val;
+  if (next) await q('INSERT INTO reactions VALUES($1,$2,$3) ON CONFLICT(usr,video) DO UPDATE SET val=$3', [req.me.id, v.id, next]); else await q('DELETE FROM reactions WHERE usr=$1 AND video=$2', [req.me.id, v.id]);
+  await learn(req.me.id, v, (next - (v.mine || 0)) * 2);
+  return one('SELECT count(*) FILTER(WHERE val=1)::int likes,count(*) FILTER(WHERE val=-1)::int dislikes,coalesce(max(val) FILTER(WHERE usr=$2),0) mine FROM reactions WHERE video=$1', [v.id, req.me.id]);
+}));
+api.post('/videos/:id/view', h(async req => {
+  const v = await getVideo(req, req.params.id), pct = clamp(+req.body.pct || 0, 0, 1), k = (uid(req) || req.ip) + ':' + v.id;
+  if (!seenBy.has(k)) { seenBy.set(k, Date.now()); await q('UPDATE videos SET views=views+1 WHERE id=$1', [v.id]); }
+  if (req.me && v.owner !== req.me.id) {
+    await q('INSERT INTO views(usr,video,pct) VALUES($1,$2,$3) ON CONFLICT(usr,video) DO UPDATE SET pct=greatest(views.pct,$3)', [req.me.id, v.id, pct]);
+    if (await one('UPDATE views SET counted=true WHERE usr=$1 AND video=$2 AND pct>=0.65 AND NOT counted RETURNING 1 x', [req.me.id, v.id])) await learn(req.me.id, v, 1);
+  }
+  return OK;
 }));
 
 // ---------- comments ----------
-const CSEL = `SELECT c.id,c.body,c.pinned,c.created,c.usr uid,u.username,u.display,u.pfp,u.is_staff,bg.label badge,bg.color badge_color,(SELECT count(*)::int FROM comment_likes l WHERE l.comment=c.id) likes,(SELECT count(*)::int FROM comment_likes l WHERE l.comment=c.id AND l.usr=$2) mine FROM comments c JOIN users u ON u.id=c.usr LEFT JOIN badges bg ON bg.id=u.badge`;
-api.get('/videos/:id/comments', h(async (req, res) => {
-  const rows = await q(`${CSEL} WHERE c.video=$1 ORDER BY c.pinned DESC,likes DESC,c.created DESC LIMIT 200`, [+req.params.id, req.me ? req.me.id : 0]);
-  const m = mode(req.me); res.json(m === 'off' ? rows : rows.flatMap(c => { if (flag(c.body)) { if (m === 'auto') return []; c.flagged = true; } return [c]; }));
+api.get('/videos/:id/comments', h(async req => {
+  const v = await getVideo(req, req.params.id);
+  const rows = await q(`SELECT c.id,c.body,c.pinned,c.parent,c.created,c.usr,${USER('u')} "user",(SELECT count(*)::int FROM comment_likes l WHERE l.comment=c.id) likes,EXISTS(SELECT 1 FROM comment_likes l WHERE l.comment=c.id AND l.usr=$2) mine FROM comments c JOIN users u ON u.id=c.usr WHERE c.video=$1 ORDER BY c.pinned DESC,likes DESC,c.id DESC LIMIT 500`, [v.id, uid(req)]);
+  return rows.filter(c => { person(req, c.user); return textField(req, c, 'body', c.usr); });
 }));
-api.post('/videos/:id/comments', need, h(async (req, res) => {
-  const [v] = await q('SELECT owner,comments_on,tags FROM videos WHERE id=$1', [+req.params.id]); if (!v) return fail(res, 'Not found', 404);
-  if (!v.comments_on) return fail(res, 'Comments are off for this video', 403);
-  if (restricted(req.me, 'comments')) return fail(res, 'Commenting is disabled on your account right now', 403);
-  const body = String(req.body.body || '').trim(); if (!body || body.length > 500) return fail(res, 'Comment must be 1-500 characters');
-  await q('INSERT INTO comments(video,usr,body) VALUES($1,$2,$3)', [+req.params.id, req.me.id, body]); await addScore(req.me.id, v.tags, 2); if (!v.tags.length) await addCreator(req.me.id, v.owner, 2); res.json({ ok: true });
+api.post('/videos/:id/comments', can('comments'), h(async req => {
+  const v = await getVideo(req, req.params.id), body = str(req.body.body, 501); if (!v.comments_on) no('The creator turned comments off.', 403); if (!body) no('Write something first.'); if (len(body) > 500) no('Comments can be up to 500 characters.');
+  limit('com' + req.me.id, 30, 3e5); let parent = null;
+  if (req.body.parent) { const p = await one('SELECT id,parent FROM comments WHERE id=$1 AND video=$2', [+req.body.parent, v.id]); if (!p) no('That comment is gone.'); parent = p.parent || p.id; }
+  const first = !(await one('SELECT 1 x FROM comments WHERE usr=$1 AND video=$2', [req.me.id, v.id]));
+  const c = await one('INSERT INTO comments(video,usr,body,parent) VALUES($1,$2,$3,$4) RETURNING id', [v.id, req.me.id, body, parent]); if (first) await learn(req.me.id, v, 2); return c;
 }));
-api.post('/comments/:id/like', need, h(async (req, res) => {
-  const id = +req.params.id; const [c] = await q('SELECT c.usr,v.owner FROM comments c JOIN videos v ON v.id=c.video WHERE c.id=$1', [id]); if (!c) return fail(res, 'Not found', 404);
-  const had = await q('DELETE FROM comment_likes WHERE usr=$1 AND comment=$2 RETURNING 1', [req.me.id, id]);
-  let n; if (!had.length) { await q('INSERT INTO comment_likes VALUES($1,$2)', [req.me.id, id]); [{ n }] = await q('SELECT count(*)::int n FROM comment_likes WHERE comment=$1', [id]);
-    if (n >= 100 && Math.log10(n) % 1 === 0) { await notify(c.usr, 'milestone', `Your comment reached ${n} likes`); if (c.owner !== c.usr) await notify(c.owner, 'milestone', `A comment on your video reached ${n} likes`); } }
-  res.json({ mine: had.length ? 0 : 1 });
+const getComment = async id => await one('SELECT c.*,v.owner,v.title FROM comments c JOIN videos v ON v.id=c.video WHERE c.id=$1', [+id || 0]) || no('That comment is gone.', 404);
+api.post('/comments/:id/like', can('likes'), h(async req => {
+  const c = await getComment(req.params.id); await getVideo(req, c.video);
+  const off = await one('DELETE FROM comment_likes WHERE usr=$1 AND comment=$2 RETURNING 1 x', [req.me.id, c.id]); if (!off) await q('INSERT INTO comment_likes VALUES($1,$2) ON CONFLICT DO NOTHING', [req.me.id, c.id]);
+  const { n } = await one('SELECT count(*)::int n FROM comment_likes WHERE comment=$1', [c.id]); let m = 100; while (m * 10 <= n) m *= 10; // 100, 1000, 10000...
+  if (n >= 100 && await one('UPDATE comments SET milestone=$2 WHERE id=$1 AND milestone<$2 RETURNING 1 x', [c.id, m])) {
+    await notify(c.usr, 'milestone', `Your comment reached ${m.toLocaleString('en-US')} likes`, { video: c.video });
+    if (c.owner !== c.usr) await notify(c.owner, 'vmilestone', `A comment on "${c.title}" reached ${m.toLocaleString('en-US')} likes`, { video: c.video });
+  }
+  return { mine: !off, likes: n };
 }));
-api.post('/comments/:id/pin', need, h(async (req, res) => {
-  const [c] = await q('SELECT c.video,c.pinned,v.owner FROM comments c JOIN videos v ON v.id=c.video WHERE c.id=$1', [+req.params.id]); if (!c || c.owner !== req.me.id) return fail(res, 'Only the creator can pin comments', 403);
-  await q('UPDATE comments SET pinned=false WHERE video=$1', [c.video]); if (!c.pinned) await q('UPDATE comments SET pinned=true WHERE id=$1', [+req.params.id]); res.json({ ok: true });
-}));
-api.delete('/comments/:id', need, h(async (req, res) => {
-  const [c] = await q('SELECT c.usr,v.owner FROM comments c JOIN videos v ON v.id=c.video WHERE c.id=$1', [+req.params.id]); if (!c) return res.json({});
-  if (![c.usr, c.owner].includes(req.me.id) && !req.me.is_staff && !req.me.is_admin) return fail(res, 'Not allowed', 403);
-  await q('DELETE FROM comments WHERE id=$1', [+req.params.id]); res.json({ ok: true });
-}));
+api.post('/comments/:id/pin', need, h(async req => { const c = await getComment(req.params.id); if (c.owner !== req.me.id) no('Only the creator of the video can pin comments.', 403); if (c.parent) no('Replies cannot be pinned.'); await q('UPDATE comments SET pinned=(id=$2 AND NOT pinned) WHERE video=$1', [c.video, c.id]); return OK; }));
+api.delete('/comments/:id', need, h(async req => { const c = await getComment(req.params.id); if (![c.usr, c.owner].includes(req.me.id) && !isStaff(req.me)) no('You cannot delete that comment.', 403); await q('DELETE FROM comments WHERE id=$1', [c.id]); return OK; }));
 
-// ---------- users / follows / stories ----------
-api.get('/users/search', h(async (req, res) => {
-  const s = '%' + String(req.query.q || '').replace(/[%_]/g, '') + '%';
-  const rows = await q('SELECT u.id,u.username,u.display,u.pfp,u.is_staff,bg.label badge,bg.color badge_color FROM users u LEFT JOIN badges bg ON bg.id=u.badge WHERE u.username ILIKE $1 OR u.display ILIKE $1 ORDER BY u.username LIMIT 20', [s]);
-  const m = mode(req.me); res.json(m === 'off' ? rows : rows.flatMap(u => { if (flag(u.display + ' ' + u.username)) { if (m === 'auto') return []; u.flagged = true; } return [u]; }));
+// ---------- profiles, follows, stories ----------
+api.get('/users/:name', h(async req => {
+  const u = await one(`SELECT u.id,u.settings,u.bio,u.created,${USER('u')} "user",(SELECT count(*)::int FROM follows WHERE followee=u.id) followers,(SELECT count(*)::int FROM follows WHERE follower=u.id) follows,(SELECT count(*)::int FROM reactions r JOIN videos v ON v.id=r.video WHERE v.owner=u.id AND r.val=1) likes,(SELECT count(*)::int FROM stories s WHERE s.usr=u.id AND s.created>=date_trunc('month',now())) stories FROM users u WHERE u.uname_lc=$1`, [req.params.name.toLowerCase()]) || no('No account has that username.', 404);
+  const rel = await relation(uid(req), u.id), s = { ...DEFAULTS, ...u.settings }, self = u.id === uid(req), p = person(req, u.user), o = { bio: u.bio };
+  if (!textField(req, o, 'bio', u.id)) { o.bio = ''; o.bio_hidden = true; }
+  const open = isStaff(req.me) || allowed(s.videos_vis, rel, self);
+  return { ...p, ...o, created: u.created, followers: u.followers, follows: u.follows, likes: u.likes, following: rel.f1, follows_me: rel.f2, story: u.stories > 0 && allowed(s.story_vis, rel, self), locked: open ? null : s.videos_vis, videos: open ? videos(req, await q(`${VIDEO} WHERE ${vis(req)} AND v.owner=$2 ORDER BY v.id DESC LIMIT 200`, [uid(req), u.id])) : [] };
 }));
-api.get('/users/:username', h(async (req, res) => {
-  const me = req.me ? req.me.id : 0; const [u] = await q('SELECT u.id,u.username,u.display,u.pfp,u.bio,u.is_staff,u.settings,bg.label badge,bg.color badge_color FROM users u LEFT JOIN badges bg ON bg.id=u.badge WHERE u.uname_lc=$1', [req.params.username.toLowerCase()]);
-  if (!u) return fail(res, 'Account not found', 404);
-  const rel = await relation(me, u.id), s = { ...DEFAULTS, ...u.settings };
-  const [c] = await q('SELECT (SELECT count(*)::int FROM follows WHERE followee=$1) followers,(SELECT count(*)::int FROM follows WHERE follower=$1) following,(SELECT count(*)::int FROM reactions r JOIN videos v ON v.id=r.video WHERE v.owner=$1 AND r.val=1) likes', [u.id]);
-  await q('DELETE FROM stories WHERE created<date_trunc(\'month\',now())');
-  const [st] = await q('SELECT count(*)::int n FROM stories WHERE usr=$1', [u.id]);
-  let videos = [], hidden = false;
-  if (allowed(s.videos_vis, rel, me === u.id)) videos = safeVids(req.me, await q(`${VSEL} WHERE ${VIS} AND v.owner=$2 ORDER BY v.created DESC`, [me, u.id])); else hidden = true;
-  const m = mode(req.me); let flagged = false; if (m !== 'off' && flag(u.display + ' ' + u.bio)) { if (m === 'auto') { u.display = 'Hidden name'; u.bio = ''; } else flagged = true; }
-  delete u.settings;
-  res.json({ ...u, ...c, following: rel.f1, follows_me: rel.f2, friends: rel.f1 && rel.f2, has_story: st.n > 0 && allowed(s.story_vis, rel, me === u.id), videos, videos_hidden: hidden, flagged });
+api.get('/me/liked', need, h(async req => videos(req, await q(`${VIDEO} JOIN reactions lk ON lk.video=v.id AND lk.usr=$1 AND lk.val=1 WHERE ${vis(req)} ORDER BY v.id DESC LIMIT 200`, [req.me.id]))));
+api.get('/users/:id/list/:which', h(async req => { const [a, b] = req.params.which === 'followers' ? ['follower', 'followee'] : ['followee', 'follower']; return people(req, await q(`SELECT ${USER('u')} "user" FROM follows f JOIN users u ON u.id=f.${a} WHERE f.${b}=$1 ORDER BY u.username LIMIT 300`, [+req.params.id || 0])); }));
+api.post('/users/:id/follow', can('follows'), h(async req => {
+  const id = +req.params.id || 0; if (id === req.me.id) no('You cannot follow yourself.'); if (!(await one('SELECT 1 x FROM users WHERE id=$1', [id]))) no('That account is gone.', 404); limit('fol' + req.me.id, 120, 36e5);
+  if (await one('DELETE FROM follows WHERE follower=$1 AND followee=$2 RETURNING 1 x', [req.me.id, id])) return { following: false, friends: false };
+  await q('INSERT INTO follows VALUES($1,$2) ON CONFLICT DO NOTHING', [req.me.id, id]); const fr = await friends(req.me.id, id);
+  await notify(id, fr ? 'friend' : 'follow', fr ? 'followed you back. You are friends now, so you can chat.' : 'followed you', { actor: req.me.id }); return { following: true, friends: fr };
 }));
-api.post('/users/:id/follow', need, h(async (req, res) => {
-  const id = +req.params.id; if (id === req.me.id) return fail(res, 'You cannot follow yourself');
-  const del = await q('DELETE FROM follows WHERE follower=$1 AND followee=$2 RETURNING 1', [req.me.id, id]);
-  if (!del.length) { await q('INSERT INTO follows VALUES($1,$2) ON CONFLICT DO NOTHING', [req.me.id, id]); const fr = await isFriend(req.me.id, id); await notify(id, 'follow', fr ? `${req.me.display} followed you back. You are now friends` : `${req.me.display} followed you`, req.me.id); }
-  res.json({ following: !del.length });
+api.get('/users/:id/story', h(async req => {
+  const id = +req.params.id || 0, u = await one('SELECT settings FROM users WHERE id=$1', [id]); if (!u || !allowed({ ...DEFAULTS, ...u.settings }.story_vis, await relation(uid(req), id), id === uid(req))) return [];
+  return q("SELECT s.id,s.kind,s.duration,s.created,m.key media FROM stories s JOIN media m ON m.id=s.media WHERE s.usr=$1 AND s.created>=date_trunc('month',now()) ORDER BY s.id", [id]);
 }));
-api.post('/story', need, upload.single('file'), h(async (req, res) => {
-  const f = req.file; if (!f) return fail(res, 'Choose a file'); const kind = /^video\//.test(f.mimetype) ? 'video' : /^image\//.test(f.mimetype) ? 'image' : null; if (!kind) return fail(res, 'Photos or videos only');
-  await q('DELETE FROM stories WHERE created<date_trunc(\'month\',now())'); const [n] = await q('SELECT count(*)::int n FROM stories WHERE usr=$1', [req.me.id]); if (n.n >= 4) return fail(res, 'Your story already has 4 items. Delete one first');
-  const d = +req.body.duration || 0; if (kind === 'video' && !(d >= 1 && d <= 10)) return fail(res, 'Story videos must be 1 to 10 seconds');
-  await q('INSERT INTO stories(usr,media,kind,duration) VALUES($1,$2,$3,$4)', [req.me.id, await saveMedia(f), kind, kind === 'video' ? d : 5]); res.json({ ok: true });
+api.post('/story', can('stories'), h(async req => {
+  if ((await one("SELECT count(*)::int n FROM stories WHERE usr=$1 AND created>=date_trunc('month',now())", [req.me.id])).n >= 4) no('Your story is full. Remove something to add more.');
+  const kind = req.body.kind === 'video' ? 'video' : 'image', d = +req.body.duration; if (kind === 'video' && !(d >= .95 && d <= 10.5)) no('Story videos must be 1 to 10 seconds long.');
+  const m = await myMedia(req, req.body.media, kind + '/'); await q('INSERT INTO stories(usr,media,kind,duration) VALUES($1,$2,$3,$4)', [req.me.id, m.id, kind, kind === 'video' ? d : 5]); return OK;
 }));
-api.delete('/story/:id', need, h(async (req, res) => { await q('DELETE FROM stories WHERE id=$1 AND usr=$2', [+req.params.id, req.me.id]); res.json({ ok: true }); }));
-api.get('/users/:id/story', h(async (req, res) => {
-  const id = +req.params.id, me = req.me ? req.me.id : 0; const [u] = await q('SELECT settings FROM users WHERE id=$1', [id]); if (!u) return res.json([]);
-  await q('DELETE FROM stories WHERE created<date_trunc(\'month\',now())');
-  if (!allowed({ ...DEFAULTS, ...u.settings }.story_vis, await relation(me, id), me === id)) return res.json([]);
-  res.json(await q('SELECT id,media,kind,duration FROM stories WHERE usr=$1 ORDER BY id', [id]));
-}));
+api.delete('/story/:id', need, h(async req => { await q('DELETE FROM stories WHERE id=$1 AND usr=$2', [+req.params.id || 0, req.me.id]); return OK; }));
 
 // ---------- chat ----------
-api.get('/friends', need, h(async (req, res) => res.json(await q('SELECT u.id,u.username,u.display,u.pfp FROM follows a JOIN follows b ON b.follower=a.followee AND b.followee=a.follower JOIN users u ON u.id=a.followee WHERE a.follower=$1 ORDER BY u.display', [req.me.id]))));
-api.get('/chats', need, h(async (req, res) => res.json(await q(`SELECT t.id,t.kind,t.name,m.status,(SELECT json_agg(json_build_object('id',u.id,'username',u.username,'display',u.display,'pfp',u.pfp)) FROM members mm JOIN users u ON u.id=mm.usr WHERE mm.thread=t.id AND mm.status='active') people,(SELECT body FROM messages x WHERE x.thread=t.id ORDER BY id DESC LIMIT 1) last FROM threads t JOIN members m ON m.thread=t.id AND m.usr=$1 ORDER BY t.last_at DESC`, [req.me.id]))));
-api.post('/chats/dm', need, h(async (req, res) => {
-  const o = +req.body.user; if (!(await isFriend(req.me.id, o))) return fail(res, 'You can only message friends', 403);
-  const key = [req.me.id, o].sort((a, b) => a - b).join('-'); let [t] = await q('SELECT id FROM threads WHERE dmkey=$1', [key]);
-  if (!t) { [t] = await q("INSERT INTO threads(kind,dmkey) VALUES('dm',$1) RETURNING id", [key]); await q('INSERT INTO members(thread,usr) VALUES($1,$2),($1,$3)', [t.id, req.me.id, o]); }
-  res.json({ id: t.id });
+const memberOf = async (req, st = 'active') => await one('SELECT t.*,m.status FROM threads t JOIN members m ON m.thread=t.id AND m.usr=$2 AND m.status=$3 WHERE t.id=$1', [+req.params.id || 0, req.me.id, st]) || no('You are not in that chat.', 403);
+const tell = async (thread, type, data) => { for (const m of await q("SELECT usr FROM members WHERE thread=$1 AND status='active'", [thread])) push(m.usr, type, { thread, ...data }); };
+api.get('/friends', need, h(async req => people(req, await q(`SELECT ${USER('u')} "user" FROM follows a JOIN follows b ON b.follower=a.followee AND b.followee=a.follower JOIN users u ON u.id=a.followee WHERE a.follower=$1 ORDER BY u.display`, [req.me.id]))));
+api.get('/chats', need, h(async req => {
+  const rows = await q(`SELECT t.id,t.kind,t.name,t.owner,t.last_at,m.status,(SELECT json_agg(${USER('u')} ORDER BY u.id) FROM members x JOIN users u ON u.id=x.usr WHERE x.thread=t.id AND x.status='active' AND x.usr<>$1) people,
+    (SELECT json_build_object('body',body,'sender',sender,'media',media,'video',video) FROM messages x WHERE x.thread=t.id ORDER BY id DESC LIMIT 1) last,(SELECT count(*)::int FROM messages x WHERE x.thread=t.id AND x.id>m.last_read AND x.sender<>$1) unread FROM threads t JOIN members m ON m.thread=t.id AND m.usr=$1 ORDER BY t.last_at DESC`, [req.me.id]);
+  return rows.map(t => { (t.people || []).forEach(p => person(req, p)); if (t.last) { const l = t.last; t.last = { mine: l.sender === req.me.id, text: l.video ? 'Shared a video' : l.media ? 'Sent a picture' : !(mode(req) === 'off' || l.sender === req.me.id) && flag(l.body) ? 'Hidden by Safety Mode' : l.body }; } return t; });
 }));
-api.post('/chats/group', need, h(async (req, res) => {
-  const ids = [...new Set((req.body.members || []).map(Number))].filter(x => x !== req.me.id), name = String(req.body.name || '').trim().slice(0, 40);
-  if (!name) return fail(res, 'Give the group a name'); if (!ids.length || ids.length > 8) return fail(res, 'Add 1 to 8 friends');
-  for (const i of ids) if (!(await isFriend(req.me.id, i))) return fail(res, 'Only friends can be added', 403);
-  const [t] = await q("INSERT INTO threads(kind,name,owner) VALUES('group',$1,$2) RETURNING id", [name, req.me.id]); await q('INSERT INTO members(thread,usr) VALUES($1,$2)', [t.id, req.me.id]);
-  for (const i of ids) { const [u] = await q('SELECT settings FROM users WHERE id=$1', [i]); const ask = { ...DEFAULTS, ...u.settings }.group_req;
-    await q('INSERT INTO members(thread,usr,status) VALUES($1,$2,$3)', [t.id, i, ask ? 'pending' : 'active']); if (ask) await notify(i, 'group', `${req.me.display} invited you to the group "${name}"`, t.id); }
-  res.json({ id: t.id });
+api.post('/chats/dm', can('chat'), h(async req => {
+  const o = +req.body.user || 0; if (!(await friends(req.me.id, o))) no('You can chat once you both follow each other.', 403); const key = [req.me.id, o].sort((a, b) => a - b).join('-');
+  await q("INSERT INTO threads(kind,dmkey) VALUES('dm',$1) ON CONFLICT DO NOTHING", [key]); const t = await one('SELECT id FROM threads WHERE dmkey=$1', [key]);
+  await q('INSERT INTO members(thread,usr) VALUES($1,$2),($1,$3) ON CONFLICT DO NOTHING', [t.id, req.me.id, o]); return t;
 }));
-api.post('/chats/:id/accept', need, h(async (req, res) => {
-  const id = +req.params.id; if (req.body.accept) await q("UPDATE members SET status='active' WHERE thread=$1 AND usr=$2 AND status='pending'", [id, req.me.id]); else await q('DELETE FROM members WHERE thread=$1 AND usr=$2 AND status=\'pending\'', [id, req.me.id]);
-  await q("UPDATE notifs SET seen=true WHERE usr=$1 AND type='group' AND ref=$2", [req.me.id, id]); res.json({ ok: true });
+async function invite(req, t, ids) {
+  for (const i of ids) if (!(await friends(req.me.id, i))) no('You can only add friends to a group.', 403);
+  for (const i of ids) { const ask = { ...DEFAULTS, ...(await one('SELECT settings FROM users WHERE id=$1', [i])).settings }.group_req;
+    const added = await one('INSERT INTO members(thread,usr,status) VALUES($1,$2,$3) ON CONFLICT DO NOTHING RETURNING 1 x', [t.id, i, ask ? 'pending' : 'active']);
+    if (added) { await notify(i, 'group', ask ? `invited you to join "${t.name}"` : `added you to "${t.name}"`, { actor: req.me.id, ref: t.id }); push(i, 'chats'); } }
+}
+const ids = v => [...new Set((Array.isArray(v) ? v : []).map(Number).filter(Number.isInteger))];
+api.post('/chats/group', can('chat'), h(async req => {
+  const name = str(req.body.name, 40), add = ids(req.body.members).filter(i => i !== req.me.id); if (!name) no('Give the group a name.'); if (!add.length || add.length > 8) no('Pick 1 to 8 friends.');
+  for (const i of add) if (!(await friends(req.me.id, i))) no('You can only add friends to a group.', 403);
+  const t = await one("INSERT INTO threads(kind,name,owner) VALUES('group',$1,$2) RETURNING id,name", [name, req.me.id]); await q('INSERT INTO members(thread,usr) VALUES($1,$2)', [t.id, req.me.id]); await invite(req, t, add); return { id: t.id };
 }));
-const member = async (t, u) => (await q("SELECT 1 FROM members WHERE thread=$1 AND usr=$2 AND status='active'", [t, u])).length > 0;
-api.get('/chats/:id/messages', need, h(async (req, res) => {
-  const id = +req.params.id; if (!(await member(id, req.me.id))) return fail(res, 'Not in this chat', 403);
-  const rows = await q('SELECT m.id,m.body,m.media,m.video,m.created,m.sender,u.display,u.username FROM messages m JOIN users u ON u.id=m.sender WHERE m.thread=$1 AND m.id>$2 ORDER BY m.id DESC LIMIT 100', [id, +req.query.after || 0]);
-  const md = mode(req.me); res.json(rows.reverse().map(m => { if (md !== 'off' && flag(m.body)) { if (md === 'auto') m.body = '[Message hidden by Safety Mode]'; else m.flagged = true; } return m; }));
+api.post('/chats/:id/add', can('chat'), h(async req => { const t = await memberOf(req), add = ids(req.body.members); if (t.kind !== 'group' || t.owner !== req.me.id) no('Only the person who made the group can add friends.', 403); if ((await one('SELECT count(*)::int n FROM members WHERE thread=$1', [t.id])).n - 1 + add.length > 8) no('Groups hold up to 8 friends.'); await invite(req, t, add); return OK; }));
+api.post('/chats/:id/answer', need, h(async req => {
+  const t = await memberOf(req, 'pending'); if (req.body.accept) await q("UPDATE members SET status='active',last_read=coalesce((SELECT max(id) FROM messages WHERE thread=$1),0) WHERE thread=$1 AND usr=$2", [t.id, req.me.id]); else await q('DELETE FROM members WHERE thread=$1 AND usr=$2', [t.id, req.me.id]);
+  await tell(t.id, 'chats'); return OK;
 }));
-api.post('/chats/:id/messages', need, upload.single('file'), h(async (req, res) => {
-  const id = +req.params.id; if (!(await member(id, req.me.id))) return fail(res, 'Not in this chat', 403);
-  const [t] = await q('SELECT kind,dmkey FROM threads WHERE id=$1', [id]);
-  if (t.kind === 'dm') { const o = t.dmkey.split('-').map(Number).find(x => x !== req.me.id); if (!(await isFriend(req.me.id, o))) return fail(res, 'You are no longer friends', 403); }
-  const body = String(req.body.body || '').slice(0, 2000); let media = null;
-  if (req.file) { if (!/^image\//.test(req.file.mimetype)) return fail(res, 'Images only'); media = await saveMedia(req.file); }
-  if (!body && !media && !req.body.video) return fail(res, 'Empty message');
-  await q('INSERT INTO messages(thread,sender,body,media,video) VALUES($1,$2,$3,$4,$5)', [id, req.me.id, body, media, +req.body.video || null]); await q('UPDATE threads SET last_at=now() WHERE id=$1', [id]); res.json({ ok: true });
+api.post('/chats/:id/leave', need, h(async req => {
+  const t = await memberOf(req); if (t.kind !== 'group') no('You can only leave groups.'); await q('DELETE FROM members WHERE thread=$1 AND usr=$2', [t.id, req.me.id]);
+  const next = await one("SELECT usr FROM members WHERE thread=$1 AND status='active' ORDER BY usr LIMIT 1", [t.id]); if (!next) await q('DELETE FROM threads WHERE id=$1', [t.id]); else if (t.owner === req.me.id) await q('UPDATE threads SET owner=$2 WHERE id=$1', [t.id, next.usr]); await tell(t.id, 'chats'); return OK;
+}));
+api.get('/chats/:id/messages', need, h(async req => {
+  const t = await memberOf(req), after = +req.query.after || 0, before = +req.query.before || 0;
+  const rows = (await q(`SELECT m.id,m.body,m.video,m.created,m.sender,k.key media,${USER('u')} "user" FROM messages m JOIN users u ON u.id=m.sender LEFT JOIN media k ON k.id=m.media WHERE m.thread=$1 AND m.id>$2 AND ($3=0 OR m.id<$3) ORDER BY m.id DESC LIMIT 60`, [t.id, after, before])).reverse();
+  const vids = rows.some(m => m.video) ? videos(req, await q(`${VIDEO} WHERE ${vis(req)} AND v.id=ANY($2::int[])`, [req.me.id, rows.map(m => m.video).filter(Boolean)])) : [];
+  for (const m of rows) { person(req, m.user); if (!textField(req, m, 'body', m.sender)) { m.body = ''; m.blocked = true; } if (m.video) { const v = vids.find(x => x.id === m.video); m.video = v ? { id: v.id, title: v.title, thumb: v.thumb, flagged: v.flagged, user: v.user } : { gone: true }; } }
+  if (rows.length && !before) await q('UPDATE members SET last_read=greatest(last_read,$3) WHERE thread=$1 AND usr=$2', [t.id, req.me.id, rows[rows.length - 1].id]);
+  return rows;
+}));
+api.post('/chats/:id/messages', can('chat'), h(async req => {
+  const t = await memberOf(req), body = str(req.body.body, 2000); limit('msg' + req.me.id, 60, 6e4);
+  if (t.kind === 'dm') { const o = t.dmkey.split('-').map(Number).find(x => x !== req.me.id); if (!(await friends(req.me.id, o))) no('You are not friends any more, so you cannot send messages here.', 403); }
+  const m = req.body.media ? (await myMedia(req, req.body.media, 'image/')).id : null, v = req.body.video ? (await getVideo(req, req.body.video)).id : null; if (!body && !m && !v) no('Write something first.');
+  const r = await one('INSERT INTO messages(thread,sender,body,media,video) VALUES($1,$2,$3,$4,$5) RETURNING id', [t.id, req.me.id, body, m, v]); await q('UPDATE threads SET last_at=now() WHERE id=$1', [t.id]); await tell(t.id, 'message'); return r;
 }));
 
-// ---------- notifications ----------
-api.get('/notifications', need, h(async (req, res) => res.json(await q("SELECT n.*,(SELECT status FROM members m WHERE m.thread=n.ref AND m.usr=n.usr AND n.type='group') gstatus FROM notifs n WHERE usr=$1 ORDER BY id DESC LIMIT 60", [req.me.id]))));
-api.post('/notifications/read', need, h(async (req, res) => { await q("UPDATE notifs SET seen=true WHERE usr=$1 AND type<>'group'", [req.me.id]); res.json({ ok: true }); }));
+// ---------- notifications, live updates, reports ----------
+api.get('/notifications', need, h(async req => {
+  const rows = await q(`SELECT n.id,n.type,n.body,n.ref,n.video,n.seen,n.created,CASE WHEN u.id IS NOT NULL THEN ${USER('u')} END "user",(SELECT status FROM members m WHERE n.type='group' AND m.thread=n.ref AND m.usr=n.usr) invite FROM notifs n LEFT JOIN users u ON u.id=n.actor WHERE n.usr=$1 ORDER BY n.id DESC LIMIT 80`, [req.me.id]);
+  await q('UPDATE notifs SET seen=true WHERE usr=$1 AND NOT seen', [req.me.id]); rows.forEach(n => person(req, n.user)); return rows;
+}));
+api.get('/live', need, (req, res) => {
+  res.set({ 'Content-Type': 'text/event-stream', 'X-Accel-Buffering': 'no' }); res.flushHeaders(); res.write(': hi\n\n');
+  const id = req.me.id, s = live.get(id) || new Set(); s.add(res); live.set(id, s); req.on('close', () => { s.delete(res); if (!s.size) live.delete(id); });
+});
+api.post('/report', need, h(async req => {
+  const { kind, id } = req.body, col = { video: 'video', comment: 'comment', account: 'account' }[kind] || no('Nothing to report.'); limit('rep' + req.me.id, 20, 36e5);
+  if (!(await one(`SELECT 1 x FROM ${{ video: 'videos', comment: 'comments', account: 'users' }[kind]} WHERE id=$1`, [+id || 0]))) no('That is already gone.');
+  await q(`INSERT INTO reports(usr,kind,${col},reason) VALUES($1,$2,$3,$4)`, [req.me.id, kind, +id, str(req.body.reason, 300)]);
+  for (const s of await q('SELECT id FROM users WHERE is_staff OR is_admin')) push(s.id, 'report'); return OK;
+}));
 
 // ---------- staff ----------
-async function target(req, res) {
-  const [t] = await q('SELECT * FROM users WHERE id=$1', [+req.params.id]); if (!t) { fail(res, 'Account not found', 404); return null; }
-  if (t.is_admin && !req.me.is_admin) { fail(res, 'You cannot act on the Wyre account', 403); return null; }
-  if (t.is_staff && !req.me.is_admin && t.id !== req.me.id) { fail(res, 'Only Wyre can act on staff accounts', 403); return null; }
-  return t;
-}
-api.get('/staff/users', need, staff, h(async (req, res) => {
-  const s = '%' + String(req.query.q || '').replace(/[%_]/g, '') + '%';
-  const rows = await q('SELECT id,username,display,email,verified,is_staff,is_admin,created,(SELECT count(*)::int FROM videos WHERE owner=users.id) videos FROM users WHERE username ILIKE $1 OR display ILIKE $1 OR email ILIKE $1 ORDER BY username LIMIT 30', [s]);
-  for (const r of rows) { r.restr = await q('SELECT id,kind,until,reason FROM restr WHERE usr=$1 AND (until IS NULL OR until>now())', [r.id]); r.badges = await q('SELECT id,label,color FROM badges WHERE usr=$1', [r.id]); }
-  res.json(rows);
+const T = [need, staff];
+const target = async req => { const t = await one('SELECT * FROM users WHERE id=$1', [+req.params.id || 0]) || no('That account is gone.', 404); if (t.id !== req.me.id && !req.me.is_admin && isStaff(t)) no('Only Endriome can do that to a staff account.', 403); return t; };
+const notMe = (req, t) => { if (t.id === req.me.id || t.is_admin) no('You cannot do that to this account.', 403); };
+const until = b => { const n = +b.amount; if (!(n > 0)) return null; const ms = n * (b.unit === 'days' ? DAY : 36e5); if (ms > 3650 * DAY) no('Use a shorter time.'); return new Date(Date.now() + ms); };
+api.get('/staff/overview', T, h(async () => ({ ...(await one("SELECT (SELECT count(*)::int FROM users) accounts,(SELECT count(*)::int FROM videos) videos,(SELECT count(*)::int FROM comments) comments,(SELECT coalesce(sum(views),0)::int FROM videos) views,(SELECT count(*)::int FROM reports WHERE NOT done) reports,(SELECT coalesce(sum(size),0)::float8 FROM media) bytes,(SELECT count(*)::int FROM users WHERE created>now()-interval '7 days') fresh")), email: mail.provider, storage: media.r2on ? 'r2' : 'database' })));
+api.post('/staff/test-email', T, h(async req => { if (!req.me.is_admin) no('Only Endriome can do that.', 403); limit('test', 5, 36e5); const to = str(req.body.to, 200); if (!/^\S+@\S+\.\S+$/.test(to)) no('Enter a real email address.'); return { sent: await mail.send(to, 'Endriome email works', 'It works', '<p>Your site can send email now.</p>', 'Your site can send email now.') }; }));
+api.get('/staff/users', T, h(async req => {
+  const s = str(req.query.q, 100).replace(/^@/, '').replace(/[%_\\]/g, '\\$&');
+  return q(`SELECT ${USER('u')} "user",u.id,coalesce(u.email,u.pending_email) email,u.verified,u.is_staff,u.is_admin,u.created,(SELECT count(*)::int FROM videos WHERE owner=u.id) videos,(SELECT count(*)::int FROM follows WHERE followee=u.id) followers,(SELECT coalesce(json_agg(json_build_object('id',r.id,'kind',r.kind,'until',r.until,'reason',r.reason) ORDER BY r.id),'[]') FROM restr r WHERE r.usr=u.id AND (r.until IS NULL OR r.until>now())) restr,(SELECT coalesce(json_agg(json_build_object('id',b.id,'label',b.label,'color',b.color,'auto',b.auto) ORDER BY b.id),'[]') FROM badges b WHERE b.usr=u.id) badges FROM users u WHERE u.username ILIKE $1 OR u.display ILIKE $1 OR u.email ILIKE $1 ORDER BY u.id DESC LIMIT 40`, ['%' + s + '%']);
 }));
-api.post('/staff/users/:id/warn', need, staff, h(async (req, res) => {
-  const t = await target(req, res); if (!t) return; const { kind, hours, reason } = req.body;
-  if (!['comments', 'posting'].includes(kind) || !(+hours > 0)) return fail(res, 'Choose a feature and a number of hours');
-  await q('INSERT INTO restr(usr,kind,until,reason) VALUES($1,$2,$3,$4)', [t.id, kind, hrs(+hours), reason || '']); await notify(t.id, 'warning', `Warning: ${kind} disabled for ${hours} hour(s). ${reason || ''}`); res.json({ ok: true });
+api.get('/staff/reports', T, h(() => q(`SELECT r.id,r.kind,r.reason,r.created,r.video,r.comment,${USER('u')} "by",(SELECT title FROM videos WHERE id=coalesce(r.video,c.video)) title,c.body,c.video cvideo,(SELECT ${USER('t')} FROM users t WHERE t.id=coalesce(r.account,c.usr,(SELECT owner FROM videos WHERE id=r.video))) target FROM reports r JOIN users u ON u.id=r.usr LEFT JOIN comments c ON c.id=r.comment WHERE NOT r.done ORDER BY r.id LIMIT 100`)));
+api.post('/staff/reports/:id/done', T, h(async req => { await q('UPDATE reports SET done=true WHERE id=$1', [+req.params.id || 0]); return OK; }));
+api.post('/staff/users/:id/warn', T, h(async req => {
+  const t = await target(req); notMe(req, t); const names = { comments: 'Commenting', posting: 'Posting', chat: 'Chat', stories: 'Stories', likes: 'Likes', follows: 'Following' }, k = Object.hasOwn(names, req.body.kind) ? req.body.kind : no('Pick a feature to turn off.'), end = until(req.body) || no('Enter how long the warning lasts.'), reason = str(req.body.reason, 200);
+  await q('INSERT INTO restr(usr,kind,until,reason) VALUES($1,$2,$3,$4)', [t.id, k, end, reason]); await notify(t.id, 'warning', `Staff gave you a warning. ${names[k]} is off for ${+req.body.amount} ${req.body.unit === 'days' ? 'days' : 'hours'}.${reason ? ' Reason: ' + reason : ''}`); push(t.id, 'me'); return OK;
 }));
-api.post('/staff/users/:id/block', need, staff, h(async (req, res) => { const t = await target(req, res); if (!t) return; await q('INSERT INTO restr(usr,kind,until,reason) VALUES($1,$2,$3,$4)', [t.id, 'blocked', +req.body.hours > 0 ? hrs(+req.body.hours) : null, req.body.reason || '']); res.json({ ok: true }); }));
-api.post('/staff/users/:id/unblock', need, staff, h(async (req, res) => { const t = await target(req, res); if (!t) return; await q('DELETE FROM restr WHERE usr=$1', [t.id]); res.json({ ok: true }); }));
-api.post('/staff/users/:id/rename', need, staff, h(async (req, res) => {
-  const t = await target(req, res); if (!t) return; const { username, display } = req.body;
-  if (username) { const x = await q('SELECT 1 FROM users WHERE uname_lc=$1 AND id<>$2', [username.toLowerCase(), t.id]); if (x.length || !username.trim()) return fail(res, 'Username unavailable'); await q('UPDATE users SET username=$1,uname_lc=$2 WHERE id=$3', [username, username.toLowerCase(), t.id]); }
-  if (display) await q('UPDATE users SET display=$1 WHERE id=$2', [display, t.id]); res.json({ ok: true });
+api.post('/staff/users/:id/block', T, h(async req => { const t = await target(req); notMe(req, t); await q("DELETE FROM restr WHERE usr=$1 AND kind='blocked'", [t.id]); await q("INSERT INTO restr(usr,kind,until,reason) VALUES($1,'blocked',$2,$3)", [t.id, until(req.body), str(req.body.reason, 200)]); push(t.id, 'me'); return OK; }));
+api.post('/staff/users/:id/lift', T, h(async req => { const t = await target(req); await q('DELETE FROM restr WHERE usr=$1 AND id=$2', [t.id, +req.body.restr || 0]); push(t.id, 'me'); return OK; }));
+api.post('/staff/users/:id/rename', T, h(async req => {
+  const t = await target(req), un = str(req.body.username, 60), d = str(req.body.display, 60); if (un && un !== t.username) { if (t.is_admin) no('The Endriome account keeps its username.'); if (await taken(un, t.id)) no('That username is taken.'); await q('UPDATE users SET username=$1,uname_lc=$2 WHERE id=$3', [un, un.toLowerCase(), t.id]); }
+  if (d) await q('UPDATE users SET display=$1 WHERE id=$2', [d, t.id]); push(t.id, 'me'); return OK;
 }));
-api.post('/staff/users/:id/badge', need, staff, h(async (req, res) => { const t = await target(req, res); if (!t) return; const { label, color } = req.body; if (!label || !/^#[0-9a-fA-F]{6}$/.test(color || '')) return fail(res, 'Give a label and a hex color'); await q('INSERT INTO badges(usr,label,color) VALUES($1,$2,$3)', [t.id, label.slice(0, 20), color]); res.json({ ok: true }); }));
-api.delete('/staff/badges/:id', need, staff, h(async (req, res) => { await q('DELETE FROM badges WHERE id=$1', [+req.params.id]); res.json({ ok: true }); }));
-api.delete('/staff/users/:id', need, staff, h(async (req, res) => { const t = await target(req, res); if (!t) return; if (t.is_admin) return fail(res, 'Cannot delete Wyre'); await q('DELETE FROM users WHERE id=$1', [t.id]); res.json({ ok: true }); }));
-api.post('/staff/users/:id/promote', need, h(async (req, res) => { if (!req.me.is_admin) return fail(res, 'Only Wyre can promote staff', 403); await q('UPDATE users SET is_staff=$1 WHERE id=$2 AND NOT is_admin', [!!req.body.staff, +req.params.id]); res.json({ ok: true }); }));
+api.post('/staff/users/:id/badge', T, h(async req => { const t = await target(req), label = str(req.body.label, 20); if (!label || !/^#[0-9a-f]{6}$/i.test(req.body.color || '')) no('Give the badge a name and a color.'); await q('INSERT INTO badges(usr,label,color) VALUES($1,$2,$3)', [t.id, label, req.body.color]); await notify(t.id, 'badge', `You got the "${label}" badge. Equip it in Account Settings.`); return OK; }));
+api.post('/staff/users/:id/unbadge', T, h(async req => { const t = await target(req); await q('DELETE FROM badges WHERE id=$1 AND usr=$2 AND NOT auto', [+req.body.badge || 0, t.id]); return OK; }));
+api.post('/staff/users/:id/promote', T, h(async req => {
+  if (!req.me.is_admin) no('Only Endriome can choose staff.', 403); const t = await target(req); notMe(req, t); const on = !!req.body.on; await q('UPDATE users SET is_staff=$1 WHERE id=$2', [on, t.id]); await q('DELETE FROM badges WHERE usr=$1 AND auto', [t.id]);
+  if (on) { const b = await one("INSERT INTO badges(usr,label,color,auto) VALUES($1,'Staff','#7a3cff',true) RETURNING id", [t.id]); await q('UPDATE users SET badge=$1 WHERE id=$2', [b.id, t.id]); await notify(t.id, 'badge', 'You are staff now. Open the Staff tab to get started.'); }
+  push(t.id, 'me'); return OK;
+}));
+api.delete('/staff/users/:id', T, h(async req => { const t = await target(req); notMe(req, t); await q('DELETE FROM users WHERE id=$1', [t.id]); return OK; }));
 
+api.use((req, res) => res.status(404).json({ error: 'That does not exist.' }));
 app.use('/api', api);
-app.use(express.static(path.join(__dirname, 'public'), { maxAge: '1h' }));
-app.get('*', (req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
+app.use(express.static(path.join(__dirname, 'public'), { setHeaders: (res, f) => res.set('Cache-Control', /\.(woff|png)$/.test(f) ? 'public,max-age=604800' : 'no-cache') }));
+app.use((req, res) => res.set('Cache-Control', 'no-cache').sendFile(path.join(__dirname, 'public', 'index.html')));
+app.use((e, req, res, next) => {
+  if (res.headersSent) return res.destroy(); const s = e.status || 500; if (s >= 500) console.error(req.method, req.path, e.message);
+  res.status(s).json({ error: e instanceof Oops || s === 502 || s === 413 || (s === 400 && !e.type) ? e.message : 'Something broke on our side. Try again.' });
+});
 
 (async () => {
-  await pool.query(SCHEMA);
-  if (process.env.WYRE_ADMIN_PASSWORD && !(await q("SELECT 1 FROM users WHERE uname_lc='wyre'")).length)
-    await q("INSERT INTO users(username,uname_lc,display,pass,is_admin,is_staff) VALUES('Wyre','wyre','Wyre',$1,true,true)", [await bcrypt.hash(process.env.WYRE_ADMIN_PASSWORD, 10)]);
-  app.listen(process.env.PORT || 3000, () => console.log('Wyre running'));
-})().catch(e => { console.error(e); process.exit(1); });
+  await init();
+  let a = await one('SELECT id,username,uname_lc FROM users WHERE is_admin ORDER BY id LIMIT 1');
+  if (a && a.uname_lc === 'wyre') await q("UPDATE users SET username='Endriome',uname_lc=$2,display=CASE WHEN display='Wyre' THEN 'Endriome' ELSE display END WHERE id=$1 AND NOT EXISTS(SELECT 1 FROM users WHERE uname_lc=$2)", [a.id, ADMIN]);
+  if (!a && ADMIN_PASSWORD) { a = await one("INSERT INTO users(username,uname_lc,display,pass,is_admin,is_staff,subjects) VALUES('Endriome',$1,'Endriome',$2,true,true,$3) RETURNING id", [ADMIN, await hashPass(ADMIN_PASSWORD), Object.keys(SUBJ).slice(0, 6)]); await init(); }
+  else if (!a) console.log('No admin account yet. Add ADMIN_PASSWORD in Render > Environment to create the Endriome account.');
+  else if (E.ADMIN_RESET === 'yes' && ADMIN_PASSWORD) { await q('UPDATE users SET pass=$1,settings=settings||\'{"twostep":false}\' WHERE id=$2', [await hashPass(ADMIN_PASSWORD), a.id]); console.log('Admin password was reset. Remove ADMIN_RESET now.'); }
+  const clean = () => media.sweep().catch(e => console.error('Cleanup:', e.message)); clean(); setInterval(clean, 36e5).unref();
+  app.listen(E.PORT || 3000, () => console.log(`Endriome is running. Files: ${media.r2on ? 'Cloudflare R2' : 'database'}. Email: ${mail.provider || 'not set up'}.`));
+})().catch(e => { console.error('Could not start:', e.message); process.exit(1); });
