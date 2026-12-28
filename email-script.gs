@@ -1,12 +1,11 @@
-// Paste this into script.google.com. It lets your Endriome site send email from your Gmail.
-// Change the text between the quotes to a long password of your own.
-const SECRET = 'CHANGE-ME';
-
+// Paste all of this into script.google.com as it is. It lets your Endriome site send email from your Gmail.
+// Your secret does not go in this code. Add it in Project Settings (the gear) > Script Properties, with the name SECRET.
 function doPost(e) {
   let result;
   try {
     const m = JSON.parse(e.postData.contents);
-    if (SECRET === 'CHANGE-ME' || m.secret !== SECRET) throw new Error('Wrong secret');
+    const secret = PropertiesService.getScriptProperties().getProperty('SECRET');
+    if (!secret || m.secret !== secret) throw new Error('Wrong secret');
     MailApp.sendEmail({ to: m.to, subject: m.subject, body: m.text, htmlBody: m.html, name: 'Endriome' });
     result = { ok: true };
   } catch (err) {

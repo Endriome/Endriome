@@ -54,8 +54,8 @@ People who get these emails will see the address they came from. If you do not w
 
 1. Sign in to the Gmail account you want to send from, then go to **script.google.com** and click **New project**.
 2. Delete what is there. Open `email-script.gs` from the `endriome` folder, copy all of it, and paste it in.
-3. Change `CHANGE-ME` near the top to a long random password. Keep the quotes around it. Save that password as `EMAIL_SCRIPT_SECRET`.
-4. Click the save icon. In the menu next to **Run**, pick **test**, then click **Run**.
+3. Click the save icon. Then click the gear on the left, scroll to **Script Properties**, and click **Add script property**. Name it `SECRET`, paste a long random password as the value, and save. Keep that password as `EMAIL_SCRIPT_SECRET`.
+4. Go back to the code (the `< >` icon). In the menu next to **Run**, pick **test**, then click **Run**.
 5. Google asks for permission. Pick your account. You will see "Google hasn't verified this app" because you made it yourself. Click **Advanced**, then **Go to (project name)**, then **Allow**. A test email lands in your inbox.
 6. Click **Deploy**, then **New deployment**. Click the gear, then **Web app**. Set:
    - Execute as: **Me**
