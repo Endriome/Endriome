@@ -50,6 +50,7 @@ export const sidePanel = on => { document.body.classList.toggle('sideoff', !on);
 export function sideStart() { document.body.classList.toggle('sideoff', store.get('side') === 'off'); document.body.append(h('button', { type: 'button', id: 'sidetab', title: 'Show the side panel', 'aria-label': 'Show the side panel', onclick: () => sidePanel(true) }, icon('back', 20))); }
 export async function discover(force) {
   const side = $('#side'); side.className = ''; side.replaceChildren(h('button', { type: 'button', class: 'ib sidehide', title: 'Hide this panel', 'aria-label': 'Hide this panel', onclick: () => sidePanel(false) }, icon('next', 20))); if (getComputedStyle(side).display === 'none') return;
+  if (S.me && !S.me.terms_ok) return side.replaceChildren();
   try { if (force || !disc || Date.now() - discAt > 6e4) { disc = await api('/discover'); discAt = Date.now(); } } catch (e) { return; }
   if (side.className) return; const max = Math.max(1, ...disc.tags.map(t => t.n));
   side.replaceChildren(side.firstChild, ...[

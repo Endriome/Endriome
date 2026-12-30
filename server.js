@@ -111,6 +111,12 @@ api.use((req, res, next) => (async () => {
   u.restr = await q('SELECT id,kind,until,reason FROM restr WHERE usr=$1 AND (until IS NULL OR until>now()) ORDER BY id', [u.id]); req.me = u;
 })().then(() => next(), next));
 api.use((req, res, next) => { const w = req.me && req.me.restr.find(r => r.kind === 'blocked'); if (w && !['/me', '/logout'].includes(req.path)) return res.status(403).json({ error: 'Your account is blocked.', blocked: true }); next(); });
+// Terms of Service. Every saved version is kept, and the newest one is the active one. Nobody signed in can use the site until they agree to it.
+let terms = { id: 0, body: '', created: null };
+const loadTerms = async () => { terms = await one('SELECT id,body,created FROM terms ORDER BY id DESC LIMIT 1') || await one('INSERT INTO terms(body) VALUES($1) RETURNING id,body,created', [require('fs').readFileSync(require('path').join(__dirname, 'lib/terms.txt'), 'utf8').trim()]); };
+const TERMS_FREE = ['/me', '/logout', '/me/delete', '/terms', '/terms/agree', '/subjects', '/live'];
+api.use((req, res, next) => { if (req.me && req.me.terms !== terms.id && !TERMS_FREE.includes(req.path) && !req.path.startsWith('/media/')) return res.status(403).json({ error: 'Agree to the Terms of Service to keep using Endriome.', terms: true }); next(); });
+api.get('/terms', h(async () => terms));
 const need = (req, res, next) => req.me ? next() : res.status(401).json({ error: 'Create an account or sign in to do that.' });
 const staff = (req, res, next) => isStaff(req.me) ? next() : res.status(403).json({ error: 'Only staff can do that.' });
 const can = kind => (req, res, next) => { if (!req.me) return need(req, res, next); const r = req.me.restr.find(x => x.kind === kind); if (r) return res.status(403).json({ error: `Staff turned off ${{ comments: 'commenting', posting: 'posting', chat: 'chat', stories: 'stories', likes: 'likes', follows: 'following' }[kind]} on your account until ${new Date(r.until).toUTCString().slice(0, 22)} UTC.` }); next(); };
@@ -123,12 +129,14 @@ const mustPass = p => { if (typeof p !== 'string' || p.length < 8 || p.length > 
 const taken = async (u, id = 0) => RESERVED.includes(u.toLowerCase()) || !!(await one('SELECT 1 x FROM users WHERE uname_lc=$1 AND id<>$2', [u.toLowerCase(), id]));
 api.get('/subjects', (req, res) => res.json(SUBJ));
 api.get('/username', h(async req => { mustUser(req.query.u); return { ok: !(await taken(req.query.u)) }; }));
+api.post('/terms/agree', need, h(async req => { if (+req.body.id !== terms.id) no('The terms were just updated. Read the new version first.', 409); await q('UPDATE users SET terms=$2 WHERE id=$1', [req.me.id, terms.id]); return OK; }));
 api.post('/signup', h(async (req, res) => {
   const { username, display, password, confirm, subjects, theme } = req.body;
   mustUser(username); mustDisplay(String(display || '')); mustPass(password); if (password !== confirm) no('The two passwords do not match.');
   if (!Array.isArray(subjects) || subjects.length !== 6 || new Set(subjects).size !== 6 || subjects.some(s => !Object.hasOwn(SUBJ, s))) no('Pick exactly 6 subjects.');
+  if (+req.body.terms !== terms.id) no(req.body.terms ? 'The terms were just updated. Read the new version, then agree to it.' : 'Agree to the Terms of Service first.');
   if (await taken(username)) no('That username is taken.'); limit('signup' + req.ip, 8, 36e5);
-  const u = await one('INSERT INTO users(username,uname_lc,display,pass,subjects,theme) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING RETURNING id', [username, username.toLowerCase(), display, await hashPass(password), subjects, theme === 'light' ? 'light' : 'dark']);
+  const u = await one('INSERT INTO users(username,uname_lc,display,pass,subjects,theme,terms) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING RETURNING id', [username, username.toLowerCase(), display, await hashPass(password), subjects, theme === 'light' ? 'light' : 'dark', terms.id]);
   if (!u) no('That username is taken.'); await signIn(req, res, u.id); return OK;
 }));
 const pending = new Map(); // sign-ins waiting for an emailed code
@@ -160,7 +168,7 @@ api.get('/me', h(async req => {
   const x = await one(`SELECT ${USER('u')} me,(SELECT key FROM media WHERE id=u.banner) banner,(SELECT count(*)::int FROM notifs WHERE usr=u.id AND NOT seen) unread,
     (SELECT count(*)::int FROM members m WHERE m.usr=u.id AND (m.status='pending' OR EXISTS(SELECT 1 FROM messages x WHERE x.thread=m.thread AND x.id>m.last_read AND x.sender<>u.id))) chats,
     (SELECT coalesce(json_agg(json_build_object('id',id,'label',label,'color',color) ORDER BY id),'[]') FROM badges WHERE usr=u.id) badges FROM users u WHERE u.id=$1`, [u.id]);
-  return { ...x.me, banner: x.banner, bio: u.bio, email: u.email, pending_email: u.pending_email, theme: u.theme, subjects: u.subjects, settings: u.settings, staff: isStaff(u), admin: u.is_admin, badges: x.badges, badge_id: u.badge, unread: x.unread, chats: x.chats, restr: u.restr,
+  return { ...x.me, banner: x.banner, bio: u.bio, email: u.email, pending_email: u.pending_email, theme: u.theme, subjects: u.subjects, settings: u.settings, staff: isStaff(u), admin: u.is_admin, badges: x.badges, badge_id: u.badge, unread: x.unread, chats: x.chats, restr: u.restr, terms_ok: u.terms === terms.id, terms_before: u.terms > 0,
     username_next: u.uname_at && +new Date(u.uname_at) + TWO_WEEKS, bio_next: u.bio_at && +new Date(u.bio_at) + TWO_WEEKS, max_mb: Math.round(media.maxBytes / 1048576), gif_key: gifKey, gif_id: sha('gif' + u.id + (E.DATABASE_URL || '')).slice(0, 32) };
 }));
 api.put('/me/theme', need, h(async req => { await q('UPDATE users SET theme=$1 WHERE id=$2', [req.body.theme === 'light' ? 'light' : 'dark', req.me.id]); return OK; }));
@@ -485,6 +493,13 @@ api.get('/staff/users', T, h(async req => {
   const s = str(req.query.q, 100).replace(/^@/, '').replace(/[%_\\]/g, '\\$&');
   return q(`SELECT ${USER('u')} "user",u.id,coalesce(u.email,u.pending_email) email,u.verified,u.is_staff,u.is_admin,u.created,(SELECT count(*)::int FROM videos WHERE owner=u.id) videos,(SELECT count(*)::int FROM follows WHERE followee=u.id) followers,(SELECT coalesce(json_agg(json_build_object('id',r.id,'kind',r.kind,'until',r.until,'reason',r.reason) ORDER BY r.id),'[]') FROM restr r WHERE r.usr=u.id AND (r.until IS NULL OR r.until>now())) restr,(SELECT coalesce(json_agg(json_build_object('id',b.id,'label',b.label,'color',b.color,'auto',b.auto) ORDER BY b.id),'[]') FROM badges b WHERE b.usr=u.id) badges FROM users u WHERE u.username ILIKE $1 OR u.display ILIKE $1 OR u.email ILIKE $1 ORDER BY u.id DESC LIMIT 40`, ['%' + s + '%']);
 }));
+api.get('/staff/terms', T, h(async () => ({ ...terms, by: (await one('SELECT u.username FROM terms t JOIN users u ON u.id=t.editor WHERE t.id=$1', [terms.id]) || {}).username })));
+api.put('/staff/terms', T, h(async req => {
+  const body = typeof req.body.body === 'string' ? req.body.body.replace(/\r\n?/g, '\n').trim() : ''; if (body.length < 50) no('The terms need at least 50 characters.'); if (body.length > 40000) no('The terms can be up to 40,000 characters.');
+  if (+req.body.id !== terms.id) no('Someone else just updated the terms. Copy your changes, then reload this page.', 409); if (body === terms.body) no('Nothing changed yet.');
+  terms = await one('INSERT INTO terms(body,editor) VALUES($1,$2) RETURNING id,body,created', [body, req.me.id]); await q('UPDATE users SET terms=$2 WHERE id=$1', [req.me.id, terms.id]); // whoever wrote it has read it
+  for (const id of live.keys()) if (id !== req.me.id) push(id, 'me'); return OK;
+}));
 api.get('/staff/reports', T, h(() => q(`SELECT r.id,r.kind,r.reason,r.created,r.video,r.comment,${USER('u')} "by",(SELECT title FROM videos WHERE id=coalesce(r.video,c.video)) title,c.body,c.video cvideo,(SELECT key FROM media WHERE id=c.media) pic,c.gif,(SELECT ${USER('t')} FROM users t WHERE t.id=coalesce(r.account,c.usr,(SELECT owner FROM videos WHERE id=r.video))) target FROM reports r JOIN users u ON u.id=r.usr LEFT JOIN comments c ON c.id=r.comment WHERE NOT r.done ORDER BY r.id LIMIT 100`)));
 api.post('/staff/reports/:id/done', T, h(async req => { await q('UPDATE reports SET done=true WHERE id=$1', [+req.params.id || 0]); return OK; }));
 api.post('/staff/users/:id/warn', T, h(async req => {
@@ -516,7 +531,7 @@ app.use((e, req, res, next) => {
 });
 
 (async () => {
-  await init();
+  await init(); await loadTerms();
   let a = await one('SELECT id,username,uname_lc FROM users WHERE is_admin ORDER BY id LIMIT 1');
   if (a && a.uname_lc === 'wyre') await q("UPDATE users SET username='Endriome',uname_lc=$2,display=CASE WHEN display='Wyre' THEN 'Endriome' ELSE display END WHERE id=$1 AND NOT EXISTS(SELECT 1 FROM users WHERE uname_lc=$2)", [a.id, ADMIN]);
   if (!a && ADMIN_PASSWORD) { a = await one("INSERT INTO users(username,uname_lc,display,pass,is_admin,is_staff,subjects) VALUES('Endriome',$1,'Endriome',$2,true,true,$3) RETURNING id", [ADMIN, await hashPass(ADMIN_PASSWORD), Object.keys(SUBJ).slice(0, 6)]); await init(); }

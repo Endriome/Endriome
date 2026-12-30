@@ -134,6 +134,10 @@ Calls work on most home internet and phone connections with no setup. Some schoo
 
 People in a call connect straight to each other, so someone technical could see the internet address (IP) of the other person. Only friends and group members can call each other.
 
+## Terms of Service
+
+Staff can change the terms in **Staff**, then **Terms**. Saving asks everyone to read and agree again before they can keep using the site. The version the site starts with is a plain-language draft, not legal advice.
+
 ## If something goes wrong
 
 - **The site does not start:** open **Logs** in Render and read the last lines. It is usually a missing or mistyped `DATABASE_URL`.

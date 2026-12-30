@@ -17,7 +17,9 @@ app.nav = () => {
     h('div', { class: 'navend' }, btn('Upload', () => signedIn() && app.go('/upload'), 'upb', 'plus'), me ? null : [btn('Sign in', () => app.signIn(), 'soft'), h('p', { class: 'mute' }, 'Watch without an account. Make one to like, comment, follow and post.')]));
 };
 app.theme = t => { document.documentElement.dataset.theme = t; store.set('theme', t); $('meta[name=theme-color]').content = t === 'light' ? '#f3edff' : '#16082f'; };
-app.refreshMe = async redraw => { const b = S.me && S.me.restr.length; try { S.me = await api('/me'); } catch (e) { return; } app.nav(); if (redraw || (S.me && S.me.restr.some(r => r.kind === 'blocked')) !== !!$('.isblocked')) if (redraw || b || (S.me && S.me.restr.length)) route(); };
+const locked = () => !!S.me && (!S.me.terms_ok || S.me.restr.some(r => r.kind === 'blocked'));
+app.refreshMe = async redraw => { const b = S.me && S.me.restr.length; try { S.me = await api('/me'); } catch (e) { return; } app.nav(); if (redraw || locked() !== !!$('.isblocked')) if (redraw || b || (S.me && S.me.restr.length)) route(); };
+app.agreed = async () => { await app.refreshMe(true); discover(true); };
 app.signIn = P.signIn; app.signUp = P.signUp; app.story = storyView;
 app.signedIn = async () => { S.me = await api('/me'); if (S.me) app.theme(S.me.theme); live && live.close(); live = null; connect(); discover(true); route(); };
 app.signedOut = () => { leaveCall(); S.me = null; live && live.close(); live = null; history.pushState(null, '', '/'); discover(true); route(); };
@@ -48,7 +50,7 @@ async function verify(token) { try { await post('/verify', { token }); await app
 async function route() {
   const me = ++turn, p = location.pathname.split('/').slice(1).map(x => { try { return decodeURIComponent(x); } catch (e) { return x; } }), qs = new URLSearchParams(location.search); app.nav(); let el;
   try {
-    if (S.me && S.me.restr.some(r => r.kind === 'blocked')) { el = P.blocked(); el.classList.add('isblocked'); }
+    if (locked()) { document.querySelectorAll('dialog[open]').forEach(d => d.close()); el = S.me.restr.some(r => r.kind === 'blocked') ? P.blocked() : await P.agree(); el.classList.add('isblocked'); }
     else if (p[0] === 'v') { const v = await api('/videos/' + p[1]); const s = stage({ list: [v], more: async seen => { const r = await post('/feed', { skip: seen.map(x => x.id) }); return r; }, end: () => empty('done', 'You reached the end', 'That is every video for now.', btn('Go to FYP', () => app.go('/'))) }); el = h('div', { class: 'viewer full' }, iconBtn('back', 'Go to FYP', () => app.go('/'), 'glass vback'), s); el.leave = s.leave; }
     else if (p[0] === 'u') { el = await P.account(p[1]); } else if (p[0] === 'account') el = await P.account(null, p[1]); else if (p[0] === 'chat') el = await P.chat(p[1]); else if (p[0] === 'notifications') el = await P.notifications(); else if (p[0] === 'settings') el = await P.settings(p[1] || 'site'); else if (p[0] === 'staff') el = await P.staff(p[1] || 'accounts', qs.get('q') || ''); else if (p[0] === 'search') el = await search(qs); else if (p[0] === 'verify') el = await verify(p[1]);
     else if (p[0] === 'upload' && S.me) { el = uploadPage(); if (qs.get('record')) { history.replaceState(null, '', '/upload'); setTimeout(() => { const b = [...document.querySelectorAll('.drop .btn')][1]; b && b.click(); }, 50); } } else if (p[0] === '' || p[0] === 'upload') el = fyp(); else el = h('div', { class: 'page' }, empty('lost', 'Nothing here', 'That page does not exist.', btn('Go to FYP', () => app.go('/'))));

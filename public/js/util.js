@@ -29,7 +29,7 @@ export const app = {}; // filled in by main.js: go, refresh, refreshMe
 export async function api(path, method = 'GET', body) {
   let r; try { r = await fetch('/api' + path, { method, headers: body ? { 'Content-Type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined }); } catch (e) { throw new Error('No connection. Check your internet and try again.'); }
   const j = await r.json().catch(() => ({}));
-  if (!r.ok) { if (j.blocked && !(S.me && S.me.restr.some(x => x.kind === 'blocked'))) app.refreshMe(true); throw Object.assign(new Error(j.error || 'Something broke. Try again.'), { status: r.status }); } return j;
+  if (!r.ok) { if (j.blocked && !(S.me && S.me.restr.some(x => x.kind === 'blocked'))) app.refreshMe(true); if (j.terms && S.me && S.me.terms_ok) app.refreshMe(true); throw Object.assign(new Error(j.error || 'Something broke. Try again.'), { status: r.status }); } return j;
 }
 export const post = (p, b = {}) => api(p, 'POST', b), put = (p, b = {}) => api(p, 'PUT', b), del = p => api(p, 'DELETE');
 export function upload(file, onprogress) {

@@ -1,0 +1,44 @@
+Welcome to Endriome. These are the rules for using the site. By making an account or staying signed in, you agree to them.
+
+# Who can use Endriome
+You must be at least 13 years old, or older if the law where you live says so. If you are under 18, a parent or guardian needs to be okay with you using Endriome.
+
+# Your account
+Keep your password to yourself. You are responsible for what happens on your account. Do not pretend to be another person, and do not make a new account to get around a block or warning.
+
+# What you post
+You still own what you post. By posting it, you let Endriome store it and show it to the people your settings allow, so the site can work. Only post things you made or have permission to use. That includes videos, pictures and music.
+
+# What is not allowed
+Do not post, send or do any of these:
+- Anything sexual that involves someone under 18. This is reported to the authorities.
+- Nudity, sexual content or graphic violence.
+- Bullying, threats, hate or slurs.
+- Anything that encourages people to hurt themselves or others.
+- Private details about someone, or pictures and videos of someone who does not want them posted.
+- Scams, spam, viruses, or trying to break into Endriome or other accounts.
+- Selling or promoting drugs, weapons or anything illegal.
+
+# What staff can do
+Staff can remove posts, change names, turn off features, and block or delete accounts that break these rules. If you see something wrong, use the Report button.
+
+# Copyright
+If someone posted your work without permission, report the post and say that it is yours. Staff will look at it and can take it down. People who keep doing this can lose their account.
+
+# What Endriome keeps about you
+Endriome keeps what you give it: your username, email if you add one, posts, comments, messages, likes and follows. It also keeps what you watch, so your FYP can learn what you like. Your password is stored scrambled, so staff cannot read it. Staff can see your email.
+Chats are private between the people in them, but they are not end-to-end encrypted. Do not send passwords or anything you need to keep secret.
+Some things use other companies. Questions to Rio go to Cloudflare, and a few search words go to Wikipedia. GIFs come from KLIPY, which can see the internet address of people who view them. People in a call connect to each other, so a technical person could see the other person's internet address.
+You can delete your account at any time in Account Settings. That removes your posts, comments and messages.
+
+# Rio and mistakes
+Rio is an AI and can be wrong. Do not rely on Rio for health, legal, money or safety decisions.
+
+# No promises
+Endriome is a small site. It can go down, change, lose things or close. It is provided as it is, without any guarantee, as far as the law allows. Keep your own copies of anything important.
+
+# Changes
+Staff can update these terms. When they do, you will be asked to read and agree to the new version before you keep using Endriome.
+
+# Questions
+Message a member of Staff on Endriome.
