@@ -1,1 +1,1 @@
-{"name":"Endriome","short_name":"Endriome","start_url":"/","display":"standalone","background_color":"#14082b","theme_color":"#14082b","icons":[{"src":"/icon-512.png","sizes":"512x512","type":"image/png"},{"src":"/logo.svg","sizes":"any","type":"image/svg+xml"}]}
+{"name":"Endriome","short_name":"Endriome","start_url":"/","display":"standalone","background_color":"#14082b","theme_color":"#14082b","icons":[{"src":"/icon-512.png?v=xmas","sizes":"512x512","type":"image/png"},{"src":"/icon-christmas.svg","sizes":"any","type":"image/svg+xml"}]}

@@ -293,15 +293,16 @@ api.post('/videos/:id/view', h(async req => {
 // ---------- comments ----------
 api.get('/videos/:id/comments', h(async req => {
   const v = await getVideo(req, req.params.id);
-  const rows = await q(`SELECT c.id,c.body,c.pinned,c.parent,c.created,c.usr,${USER('u')} "user",(SELECT count(*)::int FROM comment_likes l WHERE l.comment=c.id) likes,EXISTS(SELECT 1 FROM comment_likes l WHERE l.comment=c.id AND l.usr=$2) mine FROM comments c JOIN users u ON u.id=c.usr WHERE c.video=$1 ORDER BY c.pinned DESC,likes DESC,c.id DESC LIMIT 500`, [v.id, uid(req)]);
+  const rows = await q(`SELECT c.id,c.body,c.pinned,c.parent,c.created,c.usr,k.key media,${USER('u')} "user",(SELECT count(*)::int FROM comment_likes l WHERE l.comment=c.id) likes,EXISTS(SELECT 1 FROM comment_likes l WHERE l.comment=c.id AND l.usr=$2) mine FROM comments c JOIN users u ON u.id=c.usr LEFT JOIN media k ON k.id=c.media WHERE c.video=$1 ORDER BY c.pinned DESC,likes DESC,c.id DESC LIMIT 500`, [v.id, uid(req)]);
   return rows.filter(c => { person(req, c.user); return textField(req, c, 'body', c.usr); });
 }));
 api.post('/videos/:id/comments', can('comments'), h(async req => {
-  const v = await getVideo(req, req.params.id), body = str(req.body.body, 501); if (!v.comments_on) no('The creator turned comments off.', 403); if (!body) no('Write something first.'); if (len(body) > 500) no('Comments can be up to 500 characters.');
+  const v = await getVideo(req, req.params.id), body = str(req.body.body, 501); if (!v.comments_on) no('The creator turned comments off.', 403); if (!body && !req.body.media) no('Write something first.'); if (len(body) > 500) no('Comments can be up to 500 characters.');
   limit('com' + req.me.id, 30, 3e5); let parent = null;
   if (req.body.parent) { const p = await one('SELECT id,parent FROM comments WHERE id=$1 AND video=$2', [+req.body.parent, v.id]); if (!p) no('That comment is gone.'); parent = p.parent || p.id; }
+  const pic = req.body.media ? (await myMedia(req, req.body.media, 'image/')).id : null; if (pic && (await one('SELECT size::int size FROM media WHERE id=$1', [pic])).size > 5 * 1048576) no('Photos and GIFs in comments can be up to 5 MB.');
   const first = !(await one('SELECT 1 x FROM comments WHERE usr=$1 AND video=$2', [req.me.id, v.id]));
-  const c = await one('INSERT INTO comments(video,usr,body,parent) VALUES($1,$2,$3,$4) RETURNING id', [v.id, req.me.id, body, parent]); if (first) await learn(req.me.id, v, 2);
+  const c = await one('INSERT INTO comments(video,usr,body,parent,media) VALUES($1,$2,$3,$4,$5) RETURNING id', [v.id, req.me.id, body, parent, pic]); if (first) await learn(req.me.id, v, 2);
   const ask = ai.question(body); if (ask === null || !RIO) return c;
   return { ...c, rio: askRio(req, ask, 400, async a => { if (!(await one('SELECT 1 x FROM comments WHERE id=$1', [c.id]))) return; await q('INSERT INTO comments(video,usr,body,parent) VALUES($1,$2,$3,$4)', [v.id, RIO, a, parent || c.id]); push(req.me.id, 'comments', { video: v.id }); await notify(req.me.id, 'rio', 'answered your question', { actor: RIO, video: v.id }); }) };
 }));
@@ -481,7 +482,7 @@ api.get('/staff/users', T, h(async req => {
   const s = str(req.query.q, 100).replace(/^@/, '').replace(/[%_\\]/g, '\\$&');
   return q(`SELECT ${USER('u')} "user",u.id,coalesce(u.email,u.pending_email) email,u.verified,u.is_staff,u.is_admin,u.created,(SELECT count(*)::int FROM videos WHERE owner=u.id) videos,(SELECT count(*)::int FROM follows WHERE followee=u.id) followers,(SELECT coalesce(json_agg(json_build_object('id',r.id,'kind',r.kind,'until',r.until,'reason',r.reason) ORDER BY r.id),'[]') FROM restr r WHERE r.usr=u.id AND (r.until IS NULL OR r.until>now())) restr,(SELECT coalesce(json_agg(json_build_object('id',b.id,'label',b.label,'color',b.color,'auto',b.auto) ORDER BY b.id),'[]') FROM badges b WHERE b.usr=u.id) badges FROM users u WHERE u.username ILIKE $1 OR u.display ILIKE $1 OR u.email ILIKE $1 ORDER BY u.id DESC LIMIT 40`, ['%' + s + '%']);
 }));
-api.get('/staff/reports', T, h(() => q(`SELECT r.id,r.kind,r.reason,r.created,r.video,r.comment,${USER('u')} "by",(SELECT title FROM videos WHERE id=coalesce(r.video,c.video)) title,c.body,c.video cvideo,(SELECT ${USER('t')} FROM users t WHERE t.id=coalesce(r.account,c.usr,(SELECT owner FROM videos WHERE id=r.video))) target FROM reports r JOIN users u ON u.id=r.usr LEFT JOIN comments c ON c.id=r.comment WHERE NOT r.done ORDER BY r.id LIMIT 100`)));
+api.get('/staff/reports', T, h(() => q(`SELECT r.id,r.kind,r.reason,r.created,r.video,r.comment,${USER('u')} "by",(SELECT title FROM videos WHERE id=coalesce(r.video,c.video)) title,c.body,c.video cvideo,(SELECT key FROM media WHERE id=c.media) pic,(SELECT ${USER('t')} FROM users t WHERE t.id=coalesce(r.account,c.usr,(SELECT owner FROM videos WHERE id=r.video))) target FROM reports r JOIN users u ON u.id=r.usr LEFT JOIN comments c ON c.id=r.comment WHERE NOT r.done ORDER BY r.id LIMIT 100`)));
 api.post('/staff/reports/:id/done', T, h(async req => { await q('UPDATE reports SET done=true WHERE id=$1', [+req.params.id || 0]); return OK; }));
 api.post('/staff/users/:id/warn', T, h(async req => {
   const t = await target(req); notMe(req, t); const names = { comments: 'Commenting', posting: 'Posting', chat: 'Chat', stories: 'Stories', likes: 'Likes', follows: 'Following' }, k = Object.hasOwn(names, req.body.kind) ? req.body.kind : no('Pick a feature to turn off.'), end = until(req.body) || no('Enter how long the warning lasts.'), reason = str(req.body.reason, 200);

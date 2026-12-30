@@ -109,7 +109,9 @@ Rio's account makes itself. To let Rio answer `?Rio` questions, connect Cloudfla
 5. In Render, open **Environment**, add both, and save.
 6. The log should say **Rio: on**. Comment `?Rio What is the capital of the USA?` on a video to try it.
 
-Rio sends only the question to Cloudflare, not names, chats or earlier messages. AI makes mistakes, and Rio's profile says so.
+The log also names the AI that answered each question. If it says Rio did not get an answer, the reason is on the same line.
+
+Rio sends only the question to Cloudflare, not who asked it, and picks a few search words from it to look up on Wikipedia. Rio cannot see other messages. It can know newer facts this way, but not breaking news. AI makes mistakes, and Rio's profile says so.
 
 ## Part 8: Make calls work on every network (optional)
 
