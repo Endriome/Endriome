@@ -1,6 +1,7 @@
 // Pieces used on several pages: people, video grids, sharing, reporting, the side panel.
 import { S, h, $, icon, iconBtn, btn, app, api, post, dialog, form, field, input, toast, oops, guard, media, upload, fmt, plural, ago, store } from './util.js';
 import { cell, membrane } from './cells.js';
+import { gifBtn, gifPic } from './gifs.js';
 
 export const avatar = (u, size = 40, cls = '') => h('span', { class: 'av ' + cls, style: `width:${size}px;height:${size}px`, ...(u.pfp ? {} : { html: cell(u.username) }) }, u.pfp ? h('img', { src: media(u.pfp), alt: '', loading: 'lazy' }) : null);
 export function name(u, tag = 'b') {
@@ -44,11 +45,14 @@ export const groupArt = (g, s) => h('span', { class: 'av', style: `width:${s}px;
 
 // ---------- side panel: discover ----------
 let disc = null, discAt = 0;
+// On computers the panel can be folded away. The choice is remembered on this device.
+export const sidePanel = on => { document.body.classList.toggle('sideoff', !on); store.set('side', on ? 'on' : 'off'); discover(); (on ? $('#side .sidehide') : $('#sidetab'))?.focus(); };
+export function sideStart() { document.body.classList.toggle('sideoff', store.get('side') === 'off'); document.body.append(h('button', { type: 'button', id: 'sidetab', title: 'Show the side panel', 'aria-label': 'Show the side panel', onclick: () => sidePanel(true) }, icon('back', 20))); }
 export async function discover(force) {
-  const side = $('#side'); side.className = ''; side.replaceChildren(); if (getComputedStyle(side).display === 'none') return;
+  const side = $('#side'); side.className = ''; side.replaceChildren(h('button', { type: 'button', class: 'ib sidehide', title: 'Hide this panel', 'aria-label': 'Hide this panel', onclick: () => sidePanel(false) }, icon('next', 20))); if (getComputedStyle(side).display === 'none') return;
   try { if (force || !disc || Date.now() - discAt > 6e4) { disc = await api('/discover'); discAt = Date.now(); } } catch (e) { return; }
   if (side.className) return; const max = Math.max(1, ...disc.tags.map(t => t.n));
-  side.replaceChildren(...[
+  side.replaceChildren(side.firstChild, ...[
     disc.stories.length ? h('section', {}, h('h2', {}, 'Stories'), h('div', { class: 'stories' }, disc.stories.map(u => h('button', { type: 'button', class: 'story-b', onclick: () => app.story(u) }, avatar(u, 56, 'ring'), h('span', {}, u.display))))) : null,
     disc.tags.length ? h('section', {}, h('h2', {}, 'Growing tags'), h('div', { class: 'tags-up' }, disc.tags.map(t => link('/search?q=' + encodeURIComponent('#' + t.tag), '', h('b', {}, '#' + t.tag), h('small', {}, plural(t.n, 'post')), h('i', { style: `width:${Math.max(6, t.n / max * 100)}%` }))))) : null,
     disc.creators.length ? h('section', {}, h('h2', {}, 'People to follow'), h('div', { class: 'list' }, disc.creators.map(u => row(u, followBtn(u, false))))) : null,
@@ -62,15 +66,15 @@ export async function comments(v, onCount) {
   const close = () => { side.className = ''; discover(); }, count = h('span', { class: 'mute' }), rep = h('div', { class: 'replying', hidden: true });
   const box = h('textarea', { rows: 1, maxlength: 500, placeholder: S.me ? 'Comment or ask ?Rio' : 'Sign in to comment', 'aria-label': 'Add a comment' }), go = iconBtn('send', 'Post comment', null, 'fill');
   const setReply = c => { replyTo = c; rep.hidden = !c; rep.replaceChildren(...(c ? [`Replying to ${c.user.display}`, h('button', { type: 'button', class: 'linky', onclick: () => setReply(null) }, 'Cancel')] : [])); if (c) box.focus(); };
-  const thumb = h('div', { class: 'cadd', hidden: true }), setPic = b => { if (pic) URL.revokeObjectURL(pic.url); pic = b && { blob: b, url: URL.createObjectURL(b) }; thumb.hidden = !b; thumb.replaceChildren(...(b ? [h('img', { src: pic.url, alt: 'Picture to post' }), iconBtn('close', 'Remove picture', () => setPic(null), 'glass', 16)] : [])); };
+  const thumb = h('div', { class: 'cadd', hidden: true }), setPic = b => { if (pic && pic.blob) URL.revokeObjectURL(pic.url); pic = typeof b === 'string' ? { gif: b, url: b } : b && { blob: b, url: URL.createObjectURL(b) }; thumb.hidden = !b; thumb.replaceChildren(...(b ? [h('img', { src: pic.url, alt: 'Picture to post', referrerpolicy: 'no-referrer' }), iconBtn('close', 'Remove picture', () => setPic(null), 'glass', 16)] : [])); };
   const addPic = iconBtn('image', 'Add a photo or GIF', () => signedIn() && app.picture('Add a photo or GIF', { label: 'Add', gifs: true }, b => { if (b.size > 5 * 1048576) throw new Error('Photos and GIFs in comments can be up to 5 MB.'); setPic(b); box.focus(); }), 'soft');
-  const send = guard(go, async () => { if (!signedIn()) return; if (!box.value.trim() && !pic) return box.focus(); const to = replyTo, m = pic ? (pic.id ||= (await upload(pic.blob)).id) : undefined, r = await post(`/videos/${v.id}/comments`, { body: box.value, parent: to ? to.id : undefined, media: m }); open.add(to ? to.parent || to.id : r.id); box.value = ''; setReply(null); setPic(null); if (r.rio === 'soon') thinking(true); else if (r.rio) toast(r.rio); await load(); });
+  const send = guard(go, async () => { if (!signedIn()) return; if (!box.value.trim() && !pic) return box.focus(); const to = replyTo, m = pic && pic.blob ? (pic.id ||= (await upload(pic.blob)).id) : undefined, r = await post(`/videos/${v.id}/comments`, { body: box.value, parent: to ? to.id : undefined, media: m, gif: pic && pic.gif || undefined }); open.add(to ? to.parent || to.id : r.id); box.value = ''; setReply(null); setPic(null); if (r.rio === 'soon') thinking(true); else if (r.rio) toast(r.rio); await load(); });
   let think = false, tt; const thinking = on => { think = on; clearTimeout(tt); if (on) tt = setTimeout(() => { thinking(false); load().catch(() => { }); }, 45000); wait.hidden = !on; }, wait = h('p', { class: 'mute thinking', hidden: true, role: 'status' }, 'Rio is thinking'); side.live = e => { if (e.type === 'comments' && e.video === v.id && side.contains(list)) { thinking(false); load().catch(() => { }); } }; go.onclick = send;
   box.onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } }; box.onfocus = () => { if (!S.me) { box.blur(); app.signIn(); } };
-  side.replaceChildren(h('header', {}, h('h2', {}, 'Comments '), count, iconBtn('close', 'Close comments', close)), wait, list, v.comments_on ? h('footer', {}, rep, thumb, h('div', { class: 'compose' }, addPic, box, go)) : h('footer', {}, h('p', { class: 'mute' }, 'The creator turned comments off.')));
+  side.replaceChildren(h('header', {}, h('h2', {}, 'Comments '), count, iconBtn('close', 'Close comments', close)), wait, list, v.comments_on ? h('footer', {}, rep, thumb, h('div', { class: 'compose' }, addPic, gifBtn(signedIn, u => { setPic(u); box.focus(); }), box, go)) : h('footer', {}, h('p', { class: 'mute' }, 'The creator turned comments off.')));
   const one = c => {
     const like = h('button', { type: 'button', class: 'clike' + (c.mine ? ' on' : ''), 'aria-label': 'Like comment', 'aria-pressed': String(c.mine) }, icon('heart', 17), h('span', {}, c.likes ? fmt(c.likes) : '')); like.onclick = guard(like, async () => { if (!signedIn()) return; const r = await post(`/comments/${c.id}/like`); like.classList.toggle('on', r.mine); like.setAttribute('aria-pressed', String(r.mine)); like.lastChild.textContent = r.likes ? fmt(r.likes) : ''; });
-    const shot = c.media ? h('a', { class: 'cpic', href: media(c.media), target: '_blank', rel: 'noopener', hidden: !!c.flagged }, h('img', { src: media(c.media), alt: `Picture from ${c.user.display}`, loading: 'lazy' })) : null;
+    const shot = c.gif ? h('div', { class: 'cpic', hidden: !!c.flagged }, gifPic(c.gif)) : c.media ? h('a', { class: 'cpic', href: media(c.media), target: '_blank', rel: 'noopener', hidden: !!c.flagged }, h('img', { src: media(c.media), alt: `Picture from ${c.user.display}`, loading: 'lazy' })) : null;
     const text = c.body ? h('p', {}, c.flagged ? 'Hidden by Safety Mode. ' : c.body) : null; if (c.flagged && text) text.append(h('button', { type: 'button', class: 'linky', onclick: () => { text.textContent = c.body; if (shot) shot.hidden = false; } }, 'Show'));
     const act = (l, fn) => h('button', { type: 'button', class: 'linky', onclick: async () => { try { await fn(); } catch (e) { oops(e); } } }, l), mine = S.me && S.me.id === c.usr;
     return h('div', { class: 'com' + (c.parent ? ' rep' : '') }, link(href(c.user), '', avatar(c.user, c.parent ? 28 : 36)), h('div', {}, c.pinned ? h('small', { class: 'pinned' }, icon('pin', 13), 'Pinned by the creator') : null, h('div', { class: 'chead' }, link(href(c.user), '', name(c.user)), c.usr === v.owner ? h('small', { class: 'cre' }, 'Creator') : null, h('small', {}, ago(c.created))), text, shot,

@@ -113,7 +113,19 @@ The log also names the AI that answered each question. If it says Rio did not ge
 
 Rio sends only the question to Cloudflare, not who asked it, and picks a few search words from it to look up on Wikipedia. Rio cannot see other messages. It can know newer facts this way, but not breaking news. AI makes mistakes, and Rio's profile says so.
 
-## Part 8: Make calls work on every network (optional)
+## Part 8: Switch on the GIF finder (optional)
+
+1. Go to partner.klipy.com and make an account.
+2. Open **API Keys** and click **Add Platform**. Pick **Web**, name it Endriome, and use your site's address.
+3. Create the key and copy it.
+4. In Render, open **Environment**, click **Edit**, and add a variable named `KLIPY_KEY` with the key as its value. Click **Save, rebuild, and deploy**.
+5. The log should say **GIF finder: on**. A **GIF** button now shows next to the picture button in chats and comments.
+
+A new key is in testing mode, which allows 100 searches an hour for the whole site. For no limit, open the three-dot menu on the key and pick **Request Production**. KLIPY asks for a screen recording of the finder working.
+
+GIFs load straight from KLIPY, which is one of its rules, so they use none of your storage. It also means KLIPY can see the internet address (IP) of people who see a GIF. The key can be seen by people who are signed in, which is normal for this kind of key. Endriome always asks for KLIPY's strictest content filter. You can also block words in the KLIPY Partner Panel.
+
+## Part 9: Make calls work on every network (optional)
 
 Calls work on most home internet and phone connections with no setup. Some school, work and mobile networks block direct calls. A relay fixes that:
 
@@ -130,5 +142,5 @@ People in a call connect straight to each other, so someone technical could see 
 - **Videos upload but do not play:** check `R2_PUBLIC_URL` and that the public address is enabled. Some iPhone videos also do not play in every browser. Setting the iPhone camera to **Most Compatible** (Settings, Camera, Formats) fixes that for new videos.
 - **You forgot the Endriome password:** set `ADMIN_PASSWORD` to a new one and add `ADMIN_RESET` with the value `yes`. Let it restart, sign in, then delete `ADMIN_RESET`.
 - **Rio says it is not switched on or could not answer:** check both Rio values in Render, then look for a line starting with "Rio could not answer" in the log.
-- **A call says "Cannot connect on this network":** do Part 8, or try another network.
+- **A call says "Cannot connect on this network":** do Part 9, or try another network.
 - **Upload size:** the limit is 100 MB per file, or 500 MB with R2 on. Add `MAX_UPLOAD_MB` to change it.

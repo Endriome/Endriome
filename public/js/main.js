@@ -1,6 +1,6 @@
 // Navigation, the FYP and search pages, and live updates.
 import { S, h, $, icon, iconBtn, btn, app, api, post, input, toast, oops, store } from './util.js';
-import { discover, grid, empty, row, followBtn, subjectCells, signedIn } from './parts.js';
+import { discover, sideStart, grid, empty, row, followBtn, subjectCells, signedIn } from './parts.js';
 import { stage } from './feed.js';
 import { culture } from './cells.js';
 import { uploadPage, storyView, record } from './create.js';
@@ -63,4 +63,4 @@ function connect() {
 }
 addEventListener('popstate', () => { document.querySelectorAll('dialog[open]').forEach(d => d.close()); route(); });
 let wide = innerWidth > 1180; addEventListener('resize', () => { const w = innerWidth > 1180; if (w !== wide) { wide = w; if (!$('#side').classList.contains('open')) discover(); } });
-(async () => { nav.append(h('div')); try { [S.me, S.subjects] = await Promise.all([api('/me'), api('/subjects')]); } catch (e) { main.replaceChildren(h('div', { class: 'page' }, empty('error', 'Endriome did not load', e.message, btn('Try again', () => location.reload())))); return; } if (S.me) app.theme(S.me.theme); connect(); route(); })();
+sideStart(); (async () => { nav.append(h('div')); try { [S.me, S.subjects] = await Promise.all([api('/me'), api('/subjects')]); } catch (e) { main.replaceChildren(h('div', { class: 'page' }, empty('error', 'Endriome did not load', e.message, btn('Try again', () => location.reload())))); return; } if (S.me) app.theme(S.me.theme); connect(); route(); })();
