@@ -98,6 +98,28 @@ The free plan sleeps when nobody visits, so the first load after a quiet time ca
 4. Upload a short video.
 5. On an iPhone or iPad, open the site in Safari, tap **Share**, then **Add to Home Screen**. The new logo shows up as the icon. Delete the old Wyre bookmark first, because it keeps the old icon.
 
+## Part 7: Switch on Rio, the AI (optional)
+
+Rio's account makes itself. To let Rio answer `?Rio` questions, connect Cloudflare's AI. It is free up to a daily limit, which is hundreds of short questions, and needs no card. When a day's free amount runs out, Rio says to try again later. It starts over at midnight UTC.
+
+1. Sign in at dash.cloudflare.com. Open **AI**, then **Workers AI**.
+2. Click **Use REST API**, then **Create a Workers AI API Token**. Leave the settings as they are and create it.
+3. Copy the token. Save it as `CLOUDFLARE_AI_TOKEN`.
+4. Copy the **Account ID** on the same page. Save it as `CLOUDFLARE_ACCOUNT_ID`.
+5. In Render, open **Environment**, add both, and save.
+6. The log should say **Rio: on**. Comment `?Rio What is the capital of the USA?` on a video to try it.
+
+Rio sends only the question to Cloudflare, not names, chats or earlier messages. AI makes mistakes, and Rio's profile says so.
+
+## Part 8: Make calls work on every network (optional)
+
+Calls work on most home internet and phone connections with no setup. Some school, work and mobile networks block direct calls. A relay fixes that:
+
+1. In Cloudflare, open **Realtime**, then **TURN**, and create a TURN key. The first 1,000 GB each month are free.
+2. Add `CLOUDFLARE_TURN_KEY_ID` and `CLOUDFLARE_TURN_TOKEN` in Render.
+
+People in a call connect straight to each other, so someone technical could see the internet address (IP) of the other person. Only friends and group members can call each other.
+
 ## If something goes wrong
 
 - **The site does not start:** open **Logs** in Render and read the last lines. It is usually a missing or mistyped `DATABASE_URL`.
@@ -105,4 +127,6 @@ The free plan sleeps when nobody visits, so the first load after a quiet time ca
 - **Uploads fail with R2 on:** check all five R2 values and that the token allows **Object Read & Write**.
 - **Videos upload but do not play:** check `R2_PUBLIC_URL` and that the public address is enabled. Some iPhone videos also do not play in every browser. Setting the iPhone camera to **Most Compatible** (Settings, Camera, Formats) fixes that for new videos.
 - **You forgot the Endriome password:** set `ADMIN_PASSWORD` to a new one and add `ADMIN_RESET` with the value `yes`. Let it restart, sign in, then delete `ADMIN_RESET`.
+- **Rio says it is not switched on or could not answer:** check both Rio values in Render, then look for a line starting with "Rio could not answer" in the log.
+- **A call says "Cannot connect on this network":** do Part 8, or try another network.
 - **Upload size:** the limit is 100 MB per file, or 500 MB with R2 on. Add `MAX_UPLOAD_MB` to change it.

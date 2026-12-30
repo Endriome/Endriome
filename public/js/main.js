@@ -5,6 +5,7 @@ import { stage } from './feed.js';
 import { culture } from './cells.js';
 import { uploadPage, storyView, record } from './create.js';
 import * as P from './pages.js';
+import { event as callEvent, leave as leaveCall } from './call.js';
 
 const main = $('#main'), nav = $('#nav'); let page = null, turn = 0, feedTab = 'foryou';
 const TABS = [['/', 'fyp', 'FYP'], ['/account', 'account', 'Account'], ['/chat', 'chat', 'Chat'], ['/notifications', 'notifications', 'Notifications'], ['/settings', 'settings', 'Settings']];
@@ -19,7 +20,7 @@ app.theme = t => { document.documentElement.dataset.theme = t; store.set('theme'
 app.refreshMe = async redraw => { const b = S.me && S.me.restr.length; try { S.me = await api('/me'); } catch (e) { return; } app.nav(); if (redraw || (S.me && S.me.restr.some(r => r.kind === 'blocked')) !== !!$('.isblocked')) if (redraw || b || (S.me && S.me.restr.length)) route(); };
 app.signIn = P.signIn; app.signUp = P.signUp; app.story = storyView;
 app.signedIn = async () => { S.me = await api('/me'); if (S.me) app.theme(S.me.theme); live && live.close(); live = null; connect(); discover(true); route(); };
-app.signedOut = () => { S.me = null; live && live.close(); live = null; history.pushState(null, '', '/'); discover(true); route(); };
+app.signedOut = () => { leaveCall(); S.me = null; live && live.close(); live = null; history.pushState(null, '', '/'); discover(true); route(); };
 app.signOut = async () => { try { await post('/logout'); app.signedOut(); } catch (e) { oops(e); } };
 app.go = to => { if (location.pathname + location.search !== to) history.pushState(null, '', to); route(); };
 app.refresh = () => route();
@@ -57,7 +58,7 @@ async function route() {
 }
 let live = null;
 function connect() {
-  if (live || !S.me) return; live = new EventSource('/api/live'); live.onmessage = m => { const e = JSON.parse(m.data); if (page && page.live) page.live(e); if (e.type === 'me') return app.refreshMe(true); if (page && page.live && e.type === 'message') return; if (e.type === 'report') return S.me && S.me.staff && toast('A new report came in'); app.refreshMe(); };
+  if (live || !S.me) return; live = new EventSource('/api/live'); live.onmessage = m => { const e = JSON.parse(m.data); if (['ring', 'answered', 'declined', 'call', 'signal'].includes(e.type)) { callEvent(e); if (e.type === 'call' && page && page.live) page.live(e); return; } if (e.type === 'comments') { const s = $('#side'); return s.live && s.live(e); } if (page && page.live) page.live(e); if (e.type === 'me') return app.refreshMe(true); if (page && page.live && e.type === 'message') return; if (e.type === 'report') return S.me && S.me.staff && toast('A new report came in'); app.refreshMe(); };
   live.onopen = () => { if (live.was) { app.refreshMe(); if (page && page.live) page.live({ type: 'message', thread: +location.pathname.split('/')[2] }); } live.was = true; };
 }
 addEventListener('popstate', () => { document.querySelectorAll('dialog[open]').forEach(d => d.close()); route(); });
